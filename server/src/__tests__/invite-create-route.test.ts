@@ -1,3 +1,4 @@
+import { getTableName, type Table } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -49,8 +50,9 @@ function createDbStub() {
   };
 
   return {
-    insert() {
-      insertMock();
+    insert(table: unknown) {
+      // Count invite inserts only; security audit rows go to audit_logs.
+      if (getTableName(table as Table) !== "audit_logs") insertMock();
       return {
         values() {
           return {

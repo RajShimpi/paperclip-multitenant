@@ -9,7 +9,7 @@ import { GitCacheRestorationFailure } from "../git-workspace-restoration.js";
 import { deriveRepoNameFromRepoUrl, managedProjectCheckoutName, projectRepositoryIdentity } from "../managed-project-checkout-name.js";
 import { forbidden } from "../../errors.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
-import { materializeManagedProjectWorkspace, ensureManagedRepositoriesIgnored } from "../managed-repository-checkout.js";
+import { materializeManagedProjectWorkspace, ensureManagedRepositoriesIgnored, refreshManagedCheckoutFromRemote, describeManagedCheckoutRefresh } from "../managed-repository-checkout.js";
 import { addNestedRepositoryWorktree, isVerifiedNestedRepositoryBase, nestedRepositoryBaseCandidates, readLinkedNestedCheckout, repairMovedNestedRepositoryWorktree } from "../nested-repository-worktrees.js";
 export { materializeManagedProjectWorkspace } from "../managed-repository-checkout.js";
 import { sql } from "drizzle-orm";
@@ -596,13 +596,26 @@ async function resolveConfiguredOrManagedProjectCwd(input: {
     await retainCurrentWorkspaceSource(configuredCwd);
     return { cwd: configuredCwd, warning: null };
   }
-  return ensureManagedProjectWorkspace({
+  const repoUrl = readNonEmptyString(input.repoUrl);
+  const managed = await ensureManagedProjectWorkspace({
     companyId: input.companyId,
     projectId: input.projectId,
-    repoUrl: readNonEmptyString(input.repoUrl),
+    repoUrl,
     resolveGitAuth: input.resolveGitAuth ?? null,
     prepareLocalSource: input.prepareLocalSource,
   });
+  // Agents work on the latest pushed code: refresh a remote-backed checkout before each run.
+  if (repoUrl && !managed.warning && !localRepositoryPath(repoUrl) && managedCheckoutAutoRefreshEnabled()) {
+    const refresh = await refreshManagedCheckoutFromRemote(managed.cwd, { repoUrl, resolveGitAuth: input.resolveGitAuth ?? null });
+    const note = describeManagedCheckoutRefresh(refresh);
+    if (note) return { cwd: managed.cwd, warning: note };
+  }
+  return managed;
+}
+
+/** PAPERCLIP_GIT_AUTO_UPDATE=off keeps project checkouts exactly as they are between runs. */
+function managedCheckoutAutoRefreshEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !["off", "false", "0"].includes((env.PAPERCLIP_GIT_AUTO_UPDATE ?? "").trim().toLowerCase());
 }
 
 /**

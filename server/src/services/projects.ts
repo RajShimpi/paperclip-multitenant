@@ -94,6 +94,10 @@ export async function ensureProjectAccessMember(
     projectId: string;
     subjectType: "user" | "agent";
     subjectId: string;
+    /** Project role for a person; agents carry none. */
+    role?: "project_admin" | "developer" | "viewer" | null;
+    /** manual (default) or gitlab (added by GitLab access sync, which may also remove it). */
+    source?: "manual" | "gitlab";
   },
 ) {
   return dbOrTx.transaction(async (tx: Db) => {

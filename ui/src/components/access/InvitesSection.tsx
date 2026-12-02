@@ -11,19 +11,35 @@ import { queryKeys } from "@/lib/queryKeys";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { Badge } from "@/components/ui/badge";
 import { describeError } from "@/api/errors";
+import { useQuery } from "@tanstack/react-query";
+import type { HumanCompanyRole, InviteProjectRole } from "@/api/access";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { NativeSelect } from "@/components/ui/select";
 
 const inviteRoleOptions = [
   {
     value: "viewer",
     label: "Viewer",
-    description: "Can view organization work and follow along.",
-    gets: "View-only organization membership.",
+    description: "Read-only access to the projects you choose below.",
+    gets: "Sees only those projects, their tasks and agents. Cannot change anything.",
+  },
+  {
+    value: "project_member",
+    label: "Member",
+    description: "Works on the projects you choose below, and on GitLab projects their own GitLab account can open.",
+    gets: "Sees only those projects. Cannot see other people or other projects. Recommended for team members.",
+  },
+  {
+    value: "manager",
+    label: "Manager",
+    description: "Runs the projects you choose below: their members, settings and agents.",
+    gets: "Project admin on those projects only. No organization settings.",
   },
   {
     value: "operator",
     label: "Operator",
     description: "Can edit organization work and invite people.",
-    gets: "Full editing and audit access. Cannot approve join requests or manage member permissions.",
+    gets: "Sees every project in the company, whatever their GitLab access. Cannot approve join requests or manage member permissions.",
   },
   {
     value: "admin",
@@ -51,7 +67,11 @@ export function InvitesSection() {
   const { selectedCompanyId } = useCompany();
   const { pushToast } = useToast();
   const queryClient = useQueryClient();
-  const [humanRole, setHumanRole] = useState<"owner" | "admin" | "operator" | "viewer">("operator");
+  const [humanRole, setHumanRole] = useState<HumanCompanyRole>("project_member");
+  const [email, setEmail] = useState("");
+  const [selectedProjects, setSelectedProjects] = useState<Record<string, InviteProjectRole>>({});
+  const projectScopedRole = humanRole === "viewer" || humanRole === "project_member" || humanRole === "manager";
+  const projectsQuery = useQuery({ ...companyProjectsQuery(selectedCompanyId ?? ""), enabled: !!selectedCompanyId });
   const [latestInviteUrl, setLatestInviteUrl] = useState<string | null>(null);
   const [latestInviteCopied, setLatestInviteCopied] = useState(false);
   const latestInviteInputRef = useRef<HTMLInputElement | null>(null);
@@ -115,11 +135,21 @@ export function InvitesSection() {
         allowedJoinTypes: "human",
         humanRole,
         agentMessage: null,
+        email: email.trim() || null,
+        projects: Object.entries(selectedProjects).map(([projectId, role]) => ({
+          projectId,
+          role: humanRole === "viewer" ? "viewer" : humanRole === "manager" ? "project_admin" : role,
+        })),
       }),
     onSuccess: async (invite) => {
       setLatestInviteUrl(invite.inviteUrl);
       setLatestInviteCopied(false);
+      setEmail("");
+      setSelectedProjects({});
       const copied = await copyText(invite.inviteUrl, "Copy the invite URL manually from the field below.");
+      if (invite.emailSent) {
+        pushToast({ title: "Invite emailed", body: "We sent the invite link to that address.", tone: "success" });
+      }
 
       await queryClient.invalidateQueries({ queryKey: inviteHistoryQueryKey });
       pushToast({
@@ -134,6 +164,18 @@ export function InvitesSection() {
         body: describeError(error).body,
         tone: "error",
       });
+    },
+  });
+
+  const resendMutation = useMutation({
+    mutationFn: (inviteId: string) => accessApi.resendInvite(inviteId),
+    onSuccess: async (result) => {
+      if (result.inviteUrl) setLatestInviteUrl(result.inviteUrl);
+      await queryClient.invalidateQueries({ queryKey: inviteHistoryQueryKey });
+      pushToast({ title: "Invite sent again", body: result.emailSent ? "A new link was emailed; the old link no longer works." : "A new link is ready below; the old link no longer works.", tone: "success" });
+    },
+    onError: (error) => {
+      pushToast({ title: "Failed to resend invite", body: describeError(error).body, tone: "error" });
     },
   });
 
@@ -225,6 +267,59 @@ export function InvitesSection() {
             })}
           </div>
         </fieldset>
+
+        <div className="space-y-1">
+          <label htmlFor="invite-email" className="text-sm font-medium">Email address</label>
+          <input
+            id="invite-email"
+            type="email"
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
+            placeholder="person@example.com"
+            className="w-full max-w-md rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring"
+          />
+          <p className="text-xs text-muted-foreground">Only an account with this address can accept the invite. We email the link when email is set up.</p>
+        </div>
+
+        {projectScopedRole ? (
+          <fieldset className="space-y-2">
+            <legend className="text-sm font-medium">Projects</legend>
+            <p className="text-xs text-muted-foreground">This person sees only the projects you choose.</p>
+            <div className="rounded-xl border border-border">
+              {(projectsQuery.data ?? []).map((project, index) => {
+                const checked = project.id in selectedProjects;
+                return (
+                  <div key={project.id} className={`flex items-center gap-3 px-4 py-2 ${index > 0 ? "border-t border-border" : ""}`}>
+                    <input
+                      type="checkbox"
+                      id={`invite-project-${project.id}`}
+                      checked={checked}
+                      onChange={(event) => {
+                        const next = { ...selectedProjects };
+                        if (event.target.checked) next[project.id] = "developer";
+                        else delete next[project.id];
+                        setSelectedProjects(next);
+                      }}
+                      className="h-4 w-4"
+                    />
+                    <label htmlFor={`invite-project-${project.id}`} className="flex-1 text-sm">{project.name}</label>
+                    {checked && humanRole === "project_member" ? (
+                      <NativeSelect
+                        aria-label={`Role on ${project.name}`}
+                        className="w-40"
+                        value={selectedProjects[project.id]}
+                        onChange={(event) => setSelectedProjects({ ...selectedProjects, [project.id]: event.target.value as InviteProjectRole })}
+                      >
+                        <option value="developer">Developer</option>
+                        <option value="viewer">Viewer</option>
+                      </NativeSelect>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </fieldset>
+        ) : null}
 
         <div className="rounded-lg border border-border px-4 py-3 text-sm text-muted-foreground">
           Each invite link is single-use. Human invitees get the selected role immediately after sign-in; agent invites still create a join request for approval.
@@ -322,7 +417,13 @@ export function InvitesSection() {
                           {formatInviteState(invite.state)}
                         </Badge>
                       </td>
-                      <td className="px-5 py-3 align-top">{formatInviteAudience(invite)}</td>
+                      <td className="px-5 py-3 align-top">
+                        <div>{formatInviteAudience(invite)}</div>
+                        {invite.email ? <div className="text-xs text-muted-foreground">{invite.email}</div> : null}
+                        {invite.projects && invite.projects.length > 0 ? (
+                          <div className="text-xs text-muted-foreground">{invite.projects.length} project{invite.projects.length === 1 ? "" : "s"}</div>
+                        ) : null}
+                      </td>
                       <td className="px-5 py-3 align-top">
                         <div>{invite.invitedByUser?.name || invite.invitedByUser?.email || "Unknown inviter"}</div>
                         {invite.invitedByUser?.email && invite.invitedByUser.name ? (
@@ -343,14 +444,21 @@ export function InvitesSection() {
                       </td>
                       <td className="px-5 py-3 text-right align-top">
                         {invite.state === "active" ? (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => revokeMutation.mutate(invite.id)}
-                            disabled={revokeMutation.isPending}
-                          >
-                            Revoke
-                          </Button>
+                          <div className="flex justify-end gap-2">
+                            {invite.email ? (
+                              <Button size="sm" variant="outline" onClick={() => resendMutation.mutate(invite.id)} disabled={resendMutation.isPending}>
+                                Resend
+                              </Button>
+                            ) : null}
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => revokeMutation.mutate(invite.id)}
+                              disabled={revokeMutation.isPending}
+                            >
+                              Revoke
+                            </Button>
+                          </div>
                         ) : (
                           <span className="text-xs text-muted-foreground">Inactive</span>
                         )}

@@ -1964,11 +1964,23 @@ describeEmbeddedPostgres("authorization service", () => {
     const authorization = authorizationService(db);
     const actor = { type: "board", userId, source: "session" } as const;
 
+    // Viewers are project-scoped (docs/MULTITENANT_PLAN.md, Phase 3): an agent on no project
+    // is a company-wide tool and stays hidden; an agent on the viewer's project is visible.
     await expect(authorization.decide({
       actor,
       action: "agent:read",
       resource: { type: "agent", companyId: company.id, agentId: targetAgent.id },
-    })).resolves.toMatchObject({ allowed: true, reason: "allow_simple_company_member" });
+    })).resolves.toMatchObject({ allowed: false, reason: "deny_project_private" });
+    const shared = await createProject(db, company.id, "ViewerShared");
+    await db.insert(projectAccessMembers).values([
+      { companyId: company.id, projectId: shared.id, subjectType: "user", subjectId: userId, role: "viewer" },
+      { companyId: company.id, projectId: shared.id, subjectType: "agent", subjectId: targetAgent.id },
+    ]);
+    await expect(authorization.decide({
+      actor,
+      action: "agent:read",
+      resource: { type: "agent", companyId: company.id, agentId: targetAgent.id },
+    })).resolves.toMatchObject({ allowed: true });
     await expect(authorization.decide({
       actor,
       action: "company_scope:read",

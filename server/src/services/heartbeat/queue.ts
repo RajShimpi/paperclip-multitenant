@@ -3400,6 +3400,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           requestedByActorId: opts.requestedByActorId ?? null,
           source,
           triggerDetail,
+          agentId: agent.id,
         });
       if (!queuedResponsibleUserId) {
         throw new HttpError(

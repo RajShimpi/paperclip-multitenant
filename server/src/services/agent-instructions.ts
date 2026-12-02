@@ -1,4 +1,5 @@
 import { adoptAgentFiles, inspectAgentFile, fileHash, agentFilePath, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
+import { currentAgentHomeKey, currentAgentHomeProjectId } from "./agent-home-scope.js";
 import { invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles } from "./agent-file-durability.js";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -148,15 +149,14 @@ function resolvePathWithinRoot(rootPath: string, relativePath: string): string {
   return absolutePath;
 }
 
-export function resolveManagedInstructionsRoot(agent: AgentLike): string {
-  return path.resolve(
-    resolvePaperclipInstanceRoot(),
-    "companies",
-    agent.companyId,
-    "agents",
-    agent.id,
-    "instructions",
-  );
+/**
+ * The agent's managed directory. Inside a per-project home scope (agent-home-scope.ts) this
+ * is that project's own home, with its own file-sync markers next to it; otherwise the
+ * shared home.
+ */
+export function resolveManagedInstructionsRoot(agent: AgentLike, homeProjectId: string | null = currentAgentHomeProjectId()): string {
+  const agentDir = path.resolve(resolvePaperclipInstanceRoot(), "companies", agent.companyId, "agents", agent.id);
+  return homeProjectId ? path.join(agentDir, "projects", homeProjectId, "instructions") : path.join(agentDir, "instructions");
 }
 
 function resolveLegacyInstructionsPath(candidatePath: string, config: Record<string, unknown>): string {
@@ -549,7 +549,7 @@ export function agentInstructionsService(db?: Db) {
     const [head] = await db.select({ sha256: sql<string | null>`jsonb_path_query_first(
       ${agentFileRoots.entries}, '$[*] ? (@.path == $entry && @.kind == "file")',
       jsonb_build_object('entry', ${state.entryFile}::text)) ->> 'sha256'` }).from(agentFileRoots)
-      .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)));
+      .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id), eq(agentFileRoots.homeKey, currentAgentHomeKey())));
     if (!head) return null;
     // This head is the file authority. A missing or retired local projection
     // must not make identical instructions appear to change at admission.

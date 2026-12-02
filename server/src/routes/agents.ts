@@ -71,12 +71,17 @@ import { selectDashboardRunIds } from "../services/dashboard-run-selection.js";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { readFile, rm } from "node:fs/promises";
+import { readFile, readdir, rm } from "node:fs/promises";
 import path from "node:path";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { activityLog, agents as agentsTable, chatConversations, companies, heartbeatRuns, issues as issuesTable, projects as projectsTable } from "@paperclipai/db";
 import { and, desc, eq, inArray, not, sql } from "drizzle-orm";
+import { agentFileRoots } from "@paperclipai/db";
+import { authorizationService } from "../services/authorization.js";
+import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
+import { withAgentHomeScope } from "../services/agent-home-scope.js";
+import { recordRequestAuditEvent } from "../services/audit-logs.js";
 import { sha256Digest } from "../services/feedback-redaction.js";
 import {
   agentSkillSyncSchema,
@@ -86,6 +91,8 @@ import {
   createAgentKeySchema,
   createAgentHireSchema,
   createAgentSchema,
+  createPersonalAgentSchema,
+  type CreatePersonalAgent,
   deriveAgentUrlKey,
   isUuidLike,
   normalizeIssueIdentifier,
@@ -172,7 +179,7 @@ import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingC
 import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
 import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
-import { authorizationDeniedDetails, issueReadSqlCondition } from "../services/authorization.js";
+import { authorizationDeniedDetails, HIDDEN_DENIAL_REASONS, issueReadSqlCondition } from "../services/authorization.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
 import {
@@ -529,6 +536,8 @@ async function withHireRunLock<T>(key: string, fn: () => Promise<T>): Promise<T>
     if (hireRunLocks.get(key) === chained) hireRunLocks.delete(key);
   }
 }
+
+const AGENT_HOME_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function agentRoutes(
   db: Db,
@@ -1283,6 +1292,12 @@ export function agentRoutes(
   async function assertAgentReadAllowed(req: Request, res: Response, agent: { id: string; companyId: string }) {
     const decision = await decideAgentRead(req, agent);
     if (decision.allowed) return true;
+    // An agent the person may not know about (another Member's, or on projects they are not
+    // on) is reported as missing, never as forbidden (docs/MULTITENANT_PLAN.md §2.2).
+    if (HIDDEN_DENIAL_REASONS.has(decision.reason)) {
+      res.status(404).json({ error: "Agent not found" });
+      return false;
+    }
     res.status(403).json({ error: "Agent is outside this actor's authorization boundary" });
     return false;
   }
@@ -1857,6 +1872,59 @@ export function agentRoutes(
     throw forbidden(`Board access required: only a board user can terminate an agent. Ask a person with board access to open ${profile} and choose Terminate from its actions menu.`);
   }
 
+  /** Requests whose personal-agent edit was checked field by field (see vetPersonalAgentOwnerPatch). */
+  const vettedPersonalOwnerEdits = new WeakSet<Request>();
+  const PERSONAL_OWNER_PATCH_KEYS = new Set(["name", "title", "icon", "appearance", "capabilities", "adapterType", "adapterConfig",
+    "runtimeConfig", "status", "expectedConfigurationRevision"]);
+  const PERSONAL_OWNER_ADAPTER_CONFIG_KEYS = new Set(["model", "effort", "modelReasoningEffort", "reasoningEffort", "thinking"]);
+
+  /** True when the caller owns this personal agent but may not set up full agents (a Member). */
+  async function isLimitedPersonalAgentOwner(req: Request, agent: { companyId: string; personalOwnerUserId?: string | null }) {
+    if (!agent.personalOwnerUserId || req.actor.type !== "board" || req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return false;
+    if (req.actor.userId !== agent.personalOwnerUserId) return false;
+    const membership = await access.getMembership(agent.companyId, "user", req.actor.userId);
+    if (membership?.status === "active" && (membership.membershipRole === "owner" || membership.membershipRole === "admin")) return false;
+    // Someone who may set up full company agents keeps full control of their own.
+    const fullSetup = await access.decide({ actor: req.actor, action: "agents:create", resource: { type: "company", companyId: agent.companyId } });
+    return !fullSetup.allowed;
+  }
+
+  /**
+   * A Member may rename their personal agent and change its model and AI connection, nothing
+   * that runs commands on the host or reaches beyond the agent. Other settings need an admin.
+   */
+  async function vetPersonalAgentOwnerPatch(req: Request, agent: {
+    companyId: string; personalOwnerUserId?: string | null; adapterType: string; adapterConfig: unknown; runtimeConfig: unknown;
+  }) {
+    if (!(await isLimitedPersonalAgentOwner(req, agent))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const refuse = (what: string) => {
+      throw forbidden(`On your personal agent you can change its name, look, model, AI connection and instructions. Ask a company admin to change ${what}.`);
+    };
+    const extra = Object.keys(body).filter((key) => !PERSONAL_OWNER_PATCH_KEYS.has(key));
+    if (extra.length) refuse(extra.join(", "));
+    if (body.adapterType !== undefined && body.adapterType !== agent.adapterType) refuse("the agent type");
+    const current = asRecord(agent.adapterConfig) ?? {};
+    const requested = body.adapterConfig === undefined ? {} : asRecord(body.adapterConfig);
+    if (!requested) refuse("adapterConfig");
+    const changed = Object.keys(requested!).filter((key) => JSON.stringify(requested![key]) !== JSON.stringify(current[key]));
+    const blocked = changed.filter((key) => !PERSONAL_OWNER_ADAPTER_CONFIG_KEYS.has(key));
+    if (blocked.length) refuse(blocked.join(", "));
+    if (body.runtimeConfig !== undefined) {
+      const runtime = asRecord(body.runtimeConfig);
+      const currentRuntime = asRecord(agent.runtimeConfig) ?? {};
+      if (!runtime) refuse("runtimeConfig");
+      const runtimeChanged = Object.keys(runtime!).filter((key) => JSON.stringify(runtime![key]) !== JSON.stringify(currentRuntime[key]));
+      if (runtimeChanged.some((key) => key !== "aiConnection")) refuse(runtimeChanged.filter((key) => key !== "aiConnection").join(", "));
+      if (asRecord(runtime!.aiConnection)?.mode === "router") refuse("connection pools");
+    }
+    vettedPersonalOwnerEdits.add(req);
+  }
+
+  function personalOwnerEditScope(req: Request): Record<string, unknown> {
+    return vettedPersonalOwnerEdits.has(req) ? { personalOwnerEdit: true } : {};
+  }
+
   async function assertCanUpdateAgent(req: Request, targetAgent: { id: string; companyId: string }) {
     if (!hasCompanyAccess(req, targetAgent.companyId)) {
       throw notFound("Agent not found");
@@ -1866,6 +1934,7 @@ export function agentRoutes(
       actor: req.actor,
       action: "agent_config:update",
       resource: { type: "agent", companyId: targetAgent.companyId, agentId: targetAgent.id },
+      scope: personalOwnerEditScope(req),
     });
     if (decision.allowed) return;
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
@@ -2610,7 +2679,7 @@ export function agentRoutes(
       throw notFound("Agent not found");
     }
     assertCompanyAccess(req, targetAgent.companyId);
-    const changeScope = { requiresChangeGrant: true };
+    const changeScope = { requiresChangeGrant: true, ...personalOwnerEditScope(req) };
     const decision = await access.decide({
       actor: req.actor,
       action: "agent_config:update",
@@ -4786,6 +4855,7 @@ export function agentRoutes(
         {
           id: hiredAgentId,
           ...normalizedHireInput,
+          ...creatorOwnership(req),
           status,
           spentMonthlyCents: 0,
           lastHeartbeatAt: null,
@@ -4964,9 +5034,54 @@ export function agentRoutes(
     } else await handleAgentHire(req, res);
   });
 
-  router.post("/companies/:companyId/agents", validate(createAgentSchema), async (req, res) => {
+  router.post("/companies/:companyId/agents", validate(createAgentSchema), (req, res) => createAgentFromRequest(req, res));
+
+  /**
+   * A Member creates an agent for themselves (decision of 2026-12-02). The request is narrow
+   * on purpose: a name, Claude Code or Codex, and an AI connection the Member may already use.
+   * The agent always acts for its owner; only the owner and company admins can use it.
+   */
+  router.post("/companies/:companyId/personal-agents", validate(createPersonalAgentSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
-    await assertCanCreateAgentsForCompany(req, companyId, { hiring: true });
+    const ownerUserId = await assertCanCreatePersonalAgent(req, companyId);
+    const input = req.body as CreatePersonalAgent;
+    req.body = createAgentSchema.parse({
+      name: input.name,
+      role: "general",
+      adapterType: input.adapterType,
+      adapterConfig: input.model ? { model: input.model } : {},
+      runtimeConfig: { aiConnection: input.aiConnection },
+      ...(input.capabilities ? { capabilities: input.capabilities } : {}),
+      permissions: { canCreateAgents: false },
+      budgetMonthlyCents: 0,
+    });
+    await createAgentFromRequest(req, res, { ownerUserId });
+  });
+
+  /**
+   * Every agent a person creates belongs to that person (decision of 2026-12-02): only they can
+   * see, run, change or assign it. Agents hired by agents, and built-in or system agents, stay
+   * company agents.
+   */
+  function creatorOwnership(req: Request): { personalOwnerUserId?: string } {
+    return req.actor.type === "board" && req.actor.userId && req.actor.source !== "local_implicit"
+      ? { personalOwnerUserId: req.actor.userId } : {};
+  }
+
+  async function assertCanCreatePersonalAgent(req: Request, companyId: string): Promise<string> {
+    assertBoard(req);
+    assertCompanyAccess(req, companyId);
+    const userId = req.actor.userId;
+    if (!userId || req.actor.source === "local_implicit") throw forbidden("Sign in to create your own agent");
+    const membership = await access.getMembership(companyId, "user", userId);
+    if (!membership || membership.status !== "active") throw notFound("Company not found");
+    if (membership.membershipRole === "viewer") throw forbidden("Viewers cannot create agents");
+    return userId;
+  }
+
+  async function createAgentFromRequest(req: Request, res: Response, personal?: { ownerUserId: string }) {
+    const companyId = req.params.companyId as string;
+    if (!personal) await assertCanCreateAgentsForCompany(req, companyId, { hiring: true });
     if (req.body.budgetMonthlyCents > 0) assertBoard(req, COMPANY_BUDGETS_PAGE);
 
     const company = await db
@@ -4983,6 +5098,7 @@ export function agentRoutes(
       if (!req.actor.userId) throw forbidden("User identity required for agent setup");
     }
     if (company.requireBoardApprovalForNewAgents && !req.body.setupId) {
+      if (personal) throw conflict("This company requires an admin to approve every new agent. Ask a company admin to create it for you.");
       throw conflict(
         "Direct agent creation requires board approval. Use POST /api/companies/:companyId/agent-hires to create a pending hire approval.",
       );
@@ -5006,6 +5122,8 @@ export function agentRoutes(
       ...createInput
     } = req.body;
     const agentId = setupId ?? randomUUID();
+    if (personal) Object.assign(createInput, { actingUserId: personal.ownerUserId, personalOwnerUserId: personal.ownerUserId });
+    else Object.assign(createInput, creatorOwnership(req));
     const requestedCreateConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
     if ((createInput.runtimeConfig as Record<string, unknown> | undefined)?.cloudTrialInference === true) {
       await assertCloudTrialInferenceEligible(db, companyId);
@@ -5159,8 +5277,15 @@ export function agentRoutes(
     );
     await builtInAgentService(db).ensureCompanyDefaultAgentGrants(companyId);
 
+    if (personal) {
+      await recordRequestAuditEvent(db, req, {
+        companyId, action: "agent.personal_created", resourceType: "agent", resourceId: agent.id,
+        details: { name: agent.name, adapterType: agent.adapterType },
+      });
+    }
+
     res.status(201).json({ ...redactAgentRowForResponse(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
-  });
+  }
 
   registerAgentProjectAccessRoutes(router, db);
 
@@ -5327,6 +5452,16 @@ export function agentRoutes(
     });
   });
 
+  /** `?projectHome=<projectId>` on read routes: that project's home, if the person may read the project. */
+  async function agentProjectHomeFromQuery(req: Request, agent: { companyId: string }): Promise<string | null> {
+    const raw = typeof req.query.projectHome === "string" ? req.query.projectHome.trim() : "";
+    if (!raw) return null;
+    if (!AGENT_HOME_UUID.test(raw)) throw notFound("Project not found");
+    const decision = await authorizationService(db).can(req.actor, "project:read", { type: "project", companyId: agent.companyId, projectId: raw });
+    if (!decision.allowed) throw notFound("Project not found");
+    return raw;
+  }
+
   router.get("/agents/:id/instructions-bundle", async (req, res) => {
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
@@ -5337,19 +5472,45 @@ export function agentRoutes(
     } else {
       await authorizeInstructionRead(db, req.actor, { companyId: existing.companyId, id: existing.id });
     }
-    if (agentInstructionsBundleMode(existing) !== "external") {
-      const target = { companyId: existing.companyId, agentId: existing.id };
-      const current = await instructionRevisions.readCurrent(target, req.actor);
-      if (current) {
-        try { await instructionRevisions.materializeCurrent(target); }
-        catch (error) {
-          const bundle = await instructions.getBundle(existing);
-          bundle.warnings.push(`Saved instruction revision needs materialization: ${error instanceof Error ? error.message : String(error)}`);
-          res.json(bundle); return;
+    // ?projectHome=<projectId>: view that project's own home (read-only; Phase 9 decision 2).
+    const homeProjectId = await agentProjectHomeFromQuery(req, existing);
+    await withAgentHomeScope(homeProjectId, async () => {
+      if (agentInstructionsBundleMode(existing) !== "external") {
+        const target = { companyId: existing.companyId, agentId: existing.id };
+        const current = await instructionRevisions.readCurrent(target, req.actor);
+        if (current) {
+          try { await instructionRevisions.materializeCurrent(target); }
+          catch (error) {
+            const bundle = await instructions.getBundle(existing);
+            bundle.warnings.push(`Saved instruction revision needs materialization: ${error instanceof Error ? error.message : String(error)}`);
+            res.json(bundle); return;
+          }
         }
       }
+      res.json(await instructions.getBundle(existing));
+    });
+  });
+
+  /** An agent's homes: the shared one and one per project it has worked in (Phase 9 decision 2). */
+  router.get("/agents/:id/project-homes", async (req, res) => {
+    const id = req.params.id as string;
+    const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
+    if (!existing) return;
+    await authorizeInstructionRead(db, req.actor, { companyId: existing.companyId, id: existing.id });
+    const root = resolveManagedInstructionsRoot(existing, null);
+    const onDisk = await readdir(path.join(path.dirname(root), "projects")).catch(() => [] as string[]);
+    const heads = await db.select({ homeKey: agentFileRoots.homeKey, updatedAt: agentFileRoots.updatedAt }).from(agentFileRoots)
+      .where(and(eq(agentFileRoots.companyId, existing.companyId), eq(agentFileRoots.agentId, existing.id)));
+    const ids = [...new Set([...heads.map((head) => head.homeKey).filter(Boolean), ...onDisk])].filter((value) => AGENT_HOME_UUID.test(value));
+    const homes: Array<{ projectId: string; projectName: string; updatedAt: string | null }> = [];
+    for (const projectId of ids) {
+      const decision = await authorizationService(db).can(req.actor, "project:read", { type: "project", companyId: existing.companyId, projectId });
+      if (!decision.allowed) continue;
+      const [project] = await db.select({ name: projectsTable.name }).from(projectsTable).where(and(eq(projectsTable.id, projectId), eq(projectsTable.companyId, existing.companyId)));
+      if (!project) continue;
+      homes.push({ projectId, projectName: project.name, updatedAt: heads.find((head) => head.homeKey === projectId)?.updatedAt.toISOString() ?? null });
     }
-    res.json(await instructions.getBundle(existing));
+    res.json({ homes });
   });
 
   router.patch("/agents/:id/instructions-bundle", validate(updateAgentInstructionsBundleSchema), async (req, res) => {
@@ -5416,7 +5577,8 @@ export function agentRoutes(
       res.status(422).json({ error: "Query parameter 'path' is required" });
       return;
     }
-
+    const homeProjectId = await agentProjectHomeFromQuery(req, existing);
+    await withAgentHomeScope(homeProjectId, async () => {
     if (req.query.download === "true" && agentInstructionsBundleMode(existing) === "managed") {
       const download = await agentFiles.download(existing.companyId, existing.id, relativePath, req.actor);
       if (download === null) throw notFound("Agent file not found");
@@ -5431,6 +5593,7 @@ export function agentRoutes(
       if (snapshot) { res.json(await instructionFileDetail(existing, snapshot)); return; }
     }
     res.json(await instructions.readFile(existing, relativePath));
+    });
   });
 
   router.put("/agents/:id/instructions-bundle/file", validate(upsertAgentInstructionsFileSchema), async (req, res) => {
@@ -5671,6 +5834,7 @@ export function agentRoutes(
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
+    await vetPersonalAgentOwnerPatch(req, existing);
     // A budget change is the board-only budget control (PATCH /agents/:id/budgets),
     // so PATCH is never a way around it.
     if (hasOwn(req.body as object, "budgetMonthlyCents") && req.body.budgetMonthlyCents !== existing.budgetMonthlyCents) {
@@ -7474,6 +7638,9 @@ export function agentRoutes(
     const existing = await getAccessibleResource(req, res, heartbeat.getRun(runId), "Heartbeat run not found");
     if (!existing) return;
     if (!(await assertRunReadAllowed(req, res, existing))) return;
+    // Seeing a run is not enough to stop it (2026-12-02): stopping needs the right to change
+    // its task, or, for a run without a task, the right to run that agent.
+    await assertRunCancelAllowed(req, existing);
     const requestId = cancellationRequestId(req.body?.cancellationRequestId);
     // Stamp the cancellation as operator-initiated (this route is board-only).
     // Recovery reads this to stand down instead of classifying the cancelled
@@ -7505,6 +7672,84 @@ export function agentRoutes(
 
     res.json(run ? await runRedactions.redactForRun(run.companyId, run.id, run,
       getActorInfo(req).actorId) : null);
+  });
+
+  async function assertRunCancelAllowed(req: Request, run: { companyId: string; agentId: string; issueId?: string | null; nativeIssueId?: string | null; contextSnapshot?: unknown }) {
+    const context = run.contextSnapshot && typeof run.contextSnapshot === "object" ? run.contextSnapshot as Record<string, unknown> : {};
+    const issueId = run.issueId ?? run.nativeIssueId ?? (typeof context.issueId === "string" ? context.issueId : null);
+    const access = authorizationService(db);
+    if (issueId && /^[0-9a-f-]{36}$/i.test(issueId)) {
+      const [issue] = await db.select().from(issuesTable).where(and(eq(issuesTable.id, issueId), eq(issuesTable.companyId, run.companyId)));
+      if (issue) {
+        const decision = await access.can(req.actor, "issue:mutate", {
+          type: "issue", companyId: issue.companyId, issueId: issue.id, projectId: issue.projectId,
+          assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId, originKind: issue.originKind,
+          originId: issue.originId, status: issue.status,
+        });
+        if (decision.allowed) return;
+        if (decision.hide) throw notFound("Heartbeat run not found");
+        throw forbidden("Stopping this run needs permission to change its task");
+      }
+    }
+    const decision = await access.can(req.actor, "agent:wake", { type: "agent", companyId: run.companyId, agentId: run.agentId });
+    if (decision.allowed) return;
+    if (decision.hide) throw notFound("Heartbeat run not found");
+    throw forbidden("Stopping this run needs permission to run this agent");
+  }
+
+  /**
+   * "Stop agent" on a task (decision of 2026-12-02): cancel every run of this task that is
+   * waiting or running, then remove the agent from the task so nothing restarts until someone
+   * assigns an agent again. Other tasks of that agent are not touched. Needs permission to
+   * change the task (viewers cannot).
+   */
+  router.post("/issues/:id/stop-agent", async (req, res) => {
+    assertBoard(req);
+    const issueId = String(req.params.id);
+    const [issue] = /^[0-9a-f-]{36}$/i.test(issueId)
+      ? await db.select().from(issuesTable).where(eq(issuesTable.id, issueId))
+      : await db.select().from(issuesTable).where(eq(issuesTable.identifier, issueId));
+    if (!issue || !hasCompanyAccess(req, issue.companyId)) throw notFound("Task not found");
+    const decision = await authorizationService(db).can(req.actor, "issue:mutate", {
+      type: "issue", companyId: issue.companyId, issueId: issue.id, projectId: issue.projectId,
+      assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId, originKind: issue.originKind,
+      originId: issue.originId, status: issue.status,
+    });
+    if (!decision.allowed) {
+      if (decision.hide) throw notFound("Task not found");
+      throw forbidden("You cannot change this task");
+    }
+    const userId = req.actor.userId ?? null;
+    const active = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId),
+      inArray(heartbeatRuns.status, ["queued", "scheduled_retry", "running"]),
+      sql`(${heartbeatRuns.issueId} = ${issue.id} or ${heartbeatRuns.nativeIssueId} = ${issue.id}
+        or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}::text)`,
+    ));
+    const cancelled: string[] = [];
+    for (const run of active) {
+      const stopped = await heartbeat.cancelRun(run.id, "Agent stopped from the task by a board operator", {
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: userId, stoppedFromTask: issue.id },
+      });
+      if (stopped) cancelled.push(stopped.id);
+    }
+    const stoppedAgentId = issue.assigneeAgentId;
+    let unassigned = false;
+    if (stoppedAgentId) {
+      // An unassigned task cannot stay in progress (or in review by that agent): back to To do.
+      const status = issue.status === "in_progress" ? "todo" : undefined;
+      await issueService(db).update(issue.id, { assigneeAgentId: null, ...(status ? { status } : {}), actorUserId: userId, companyGuard: issue.companyId } as never);
+      unassigned = true;
+    }
+    await logActivity(db, {
+      companyId: issue.companyId, actorType: "user", actorId: userId ?? "board", action: "issue.agent_stopped",
+      entityType: "issue", entityId: issue.id, details: { agentId: stoppedAgentId, cancelledRunIds: cancelled, unassigned },
+    });
+    await recordRequestAuditEvent(db, req, {
+      companyId: issue.companyId, action: "agent.stopped", resourceType: "issue", resourceId: issue.id,
+      details: { agentId: stoppedAgentId, cancelledRuns: cancelled.length, unassigned },
+    });
+    res.json({ cancelledRunIds: cancelled, unassigned, agentId: stoppedAgentId });
   });
 
   router.post(

@@ -7,13 +7,23 @@ import {
   JOIN_REQUEST_TYPES,
   PERMISSION_KEYS,
 } from "../constants.js";
+import { PROJECT_ACCESS_ROLE_KEYS } from "../access-roles.js";
 import { optionalAgentAdapterTypeSchema } from "../adapter-type.js";
+
+export const inviteProjectAssignmentSchema = z.object({
+  projectId: z.string().uuid(),
+  role: z.enum(PROJECT_ACCESS_ROLE_KEYS).default("developer"),
+});
 
 export const createCompanyInviteSchema = z.object({
   allowedJoinTypes: z.enum(INVITE_JOIN_TYPES).default("both"),
   humanRole: z.enum(HUMAN_COMPANY_MEMBERSHIP_ROLES).optional().nullable(),
   defaultsPayload: z.record(z.string(), z.unknown()).optional().nullable(),
   agentMessage: z.string().max(4000).optional().nullable(),
+  /** Binds the invite to this address: only an account with this email can accept it. */
+  email: z.string().trim().toLowerCase().email().max(320).optional().nullable(),
+  /** Projects (and project roles) the person gets when they accept. */
+  projects: z.array(inviteProjectAssignmentSchema).max(100).optional(),
 });
 
 export type CreateCompanyInvite = z.infer<typeof createCompanyInviteSchema>;

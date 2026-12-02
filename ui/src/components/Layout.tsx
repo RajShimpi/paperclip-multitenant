@@ -1,4 +1,5 @@
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
+import { GitlabConnectionBanner } from "@/components/security/GitlabConnectionBanner";
 import { CoordinatorChatReferencesProvider } from "./coordinator/CoordinatorChatReferences";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useBrowserTimeZoneSync } from "@/hooks/useBrowserTimeZoneSync";
@@ -667,6 +668,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                 />
               ) : (
                 <RouteErrorBoundary>
+                  <GitlabConnectionBanner />
                   <Outlet />
                 </RouteErrorBoundary>
               )}

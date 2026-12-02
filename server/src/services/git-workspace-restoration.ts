@@ -267,7 +267,8 @@ export async function assertReproducibleBaseGitStorage(cwd: string, signal?: Abo
       if (entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) throw new Error("unsupported_git_storage");
       if (entry.isDirectory()) { await walk(name); continue; }
       const valid = /^objects\/[0-9a-f]{2}\/[0-9a-f]{38}$/.test(name)
-        || /^objects\/pack\/pack-[0-9a-f]{40}\.(pack|idx|rev|bitmap)$/.test(name)
+        // `.promisor` marks a pack from a partial clone (large old files skipped on first clone).
+        || /^objects\/pack\/pack-[0-9a-f]{40}\.(pack|idx|rev|bitmap|promisor)$/.test(name)
         || /^(refs|logs\/refs)\/(heads|remotes\/origin)\//.test(name)
         || name === "logs/HEAD";
       if (!valid) throw new Error("unknown_git_storage_file");

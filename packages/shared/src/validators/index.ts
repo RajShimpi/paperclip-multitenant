@@ -350,6 +350,9 @@ export {
   builtInAgentResetSchema,
   createAgentHireSchema,
   updateAgentSchema,
+  createPersonalAgentSchema,
+  PERSONAL_AGENT_ADAPTER_TYPES,
+  type CreatePersonalAgent,
   agentRuntimeSettingsPatchSchema,
   type AgentRuntimeSettingsPatch,
   agentRuntimeConfigSchema,
@@ -395,6 +398,7 @@ export {
   createProjectSchema,
   updateProjectSchema,
   addProjectAccessMemberSchema,
+  updateProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
   projectExecutionWorkspacePolicySchema,
@@ -402,6 +406,7 @@ export {
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,
+  type UpdateProjectAccessMember,
   type CreateProjectWorkspace,
   type UpdateProjectWorkspace,
   type ProjectExecutionWorkspacePolicy,
@@ -801,6 +806,7 @@ export {
 
 export {
   createCompanyInviteSchema,
+  inviteProjectAssignmentSchema,
   createOpenClawInvitePromptSchema,
   acceptInviteSchema,
   listCompanyInvitesQuerySchema,

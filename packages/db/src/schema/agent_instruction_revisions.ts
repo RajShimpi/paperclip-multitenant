@@ -94,6 +94,8 @@ export const agentInstructionWorkingCopies = pgTable(
     companyId: uuid("company_id").notNull(),
     agentId: uuid("agent_id").notNull(),
     responsibleUserId: text("responsible_user_id").notNull(),
+    /** The project home this copy belongs to; null for the agent's shared home. */
+    homeProjectId: uuid("home_project_id"),
     entryFile: text("entry_file").notNull(),
     baseRevisionId: uuid("base_revision_id"),
     baseHash: text("base_hash").notNull(),

@@ -1,5 +1,7 @@
-import { pgTable, uuid, text, timestamp, jsonb, index, uniqueIndex } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import { pgTable, uuid, text, timestamp, jsonb, index, integer, uniqueIndex, check } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
+import { projects } from "./projects.js";
 
 export const invites = pgTable(
   "invites",
@@ -14,6 +16,10 @@ export const invites = pgTable(
     invitedByUserId: text("invited_by_user_id"),
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
     acceptedAt: timestamp("accepted_at", { withTimezone: true }),
+    /** Lower-cased address the invite is bound to. NULL = a link invite anyone holding the token can use. */
+    email: text("email"),
+    lastSentAt: timestamp("last_sent_at", { withTimezone: true }),
+    sendCount: integer("send_count").notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -25,5 +31,26 @@ export const invites = pgTable(
       table.revokedAt,
       table.expiresAt,
     ),
+  }),
+);
+
+/** Projects (and project roles) an invite grants once accepted. */
+export const inviteProjectAssignments = pgTable(
+  "invite_project_assignments",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    inviteId: uuid("invite_id").notNull().references(() => invites.id, { onDelete: "cascade" }),
+    projectId: uuid("project_id").notNull().references(() => projects.id, { onDelete: "cascade" }),
+    projectRole: text("project_role").notNull().default("developer"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    projectRoleCheck: check(
+      "invite_project_assignments_role_check",
+      sql`${table.projectRole} in ('project_admin', 'developer', 'viewer')`,
+    ),
+    inviteProjectUq: uniqueIndex("invite_project_assignments_invite_project_uq").on(table.inviteId, table.projectId),
+    companyProjectIdx: index("invite_project_assignments_company_project_idx").on(table.companyId, table.projectId),
   }),
 );

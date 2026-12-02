@@ -1,4 +1,5 @@
 import { useDesignSandbox } from "@/context/DesignSandboxContext";
+import { GitlabConnectionBanner } from "@/components/security/GitlabConnectionBanner";
 import { DesignSandboxSidebar } from "./DesignSandboxSidebar";
 import { BoardDialogs } from "./BoardDialogs";
 import { CloudTrialGate } from "./CloudTrialGate";
@@ -590,6 +591,7 @@ export function Layout() {
                   />
                 ) : (
                   <RouteErrorBoundary>
+                    <GitlabConnectionBanner />
                     <Outlet />
                   </RouteErrorBoundary>
                 )}

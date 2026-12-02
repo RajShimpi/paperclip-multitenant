@@ -25,6 +25,10 @@ export interface ProjectAccessMember {
   subjectId: string;
   subjectDisplayName: string | null;
   subjectAvatarUrl: string | null;
+  /** A person's project role; agents and pre-role rows carry null (treated as developer). */
+  role?: "project_admin" | "developer" | "viewer" | null;
+  /** manual: added in Paperclip; gitlab: added by GitLab access sync. */
+  source?: "manual" | "gitlab";
   createdAt: Date;
 }
 

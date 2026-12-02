@@ -7,7 +7,7 @@ import { noteRunStartupStep } from "./run-startup-stage.js";
 
 type PreparationPhase = "environment_selection" | "execution_configuration" | "session"
   | "agent_read" | "chat_completion" | "conversation" | "runtime_state" | "issue_context"
-  | "run_identity" | "trust_preset" | "task_context"
+  | "run_identity" | "acting_user_access" | "trust_preset" | "task_context"
   | "chat_retry_admission" | "workspace_selection" | "dependency_readiness" | "issue_checkout"
   | "instance_settings" | "workspace_context" | "project_context" | "plan_wake_routing"
   | "routine_environment" | "responsible_user" | "execution_start"
@@ -57,7 +57,7 @@ export type ExecutionPhase =
   | "workspace.access.workspace_read" | "workspace.access.source_read" | "workspace.access.projects_read"
   | "workspace.access.task_authorization" | "workspace.access.trust" | "workspace.access.trust.project_read"
   | "authorization.base" | "authorization.responsible_user" | "authorization.authorizing_user"
-  | "authorization.task_privacy" | "authorization.project_privacy"
+  | "authorization.task_privacy" | "authorization.project_privacy" | "authorization.project_role"
   | "workspace.repository.binding" | "workspace.repository.current_policy" | "workspace.repository.acquisition"
   | "workspace.repository.catalog" | "workspace.repository.receipts" | "workspace.repository.paths"
   | "workspace.repository.fs_prepare" | "workspace.repository.publication" | "workspace.repository.lock_wait"

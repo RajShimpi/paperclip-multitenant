@@ -173,6 +173,19 @@ import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
 import { agentChatMessageRoutes } from "./routes/agent-chat-messages.js";
 import { activityRoutes } from "./routes/activity.js";
+import { auditLogRoutes } from "./routes/audit-logs.js";
+import { gitlabRoutes } from "./routes/gitlab.js";
+import { agentActingUserRoutes } from "./routes/agent-acting-user.js";
+import { userBudgetRoutes } from "./routes/user-budgets.js";
+import { meRoutes } from "./routes/me.js";
+import { integrationRoutes } from "./routes/integrations.js";
+import { integrationDeliveryService } from "./integrations/integration-delivery.js";
+import { assertIsolationSettings } from "./multitenant-isolation-guard.js";
+import { gitlabAccessSyncWorker } from "./services/gitlab/gitlab-access-sync.js";
+import { securityHeaders, resolveSecurityHeadersOptions } from "./middleware/security-headers.js";
+import { corsAllowlist, configuredCorsOrigins } from "./middleware/cors-allowlist.js";
+import { requireAdminTwoFactor } from "./middleware/require-admin-two-factor.js";
+import { resolveAuthSecurityConfig } from "./auth/auth-security-config.js";
 import { dashboardRoutes } from "./routes/dashboard.js";
 import { attentionRoutes } from "./routes/attention.js";
 import { decisionTrainingRoutes } from "./routes/decision-training.js";
@@ -263,7 +276,7 @@ import {
   flushPluginLogBuffer,
 } from "./services/plugin-host-services.js";
 import { createPluginEventBus } from "./services/plugin-event-bus.js";
-import { setPluginEventBus } from "./services/activity-log.js";
+import { registerActivityObserver, setPluginEventBus } from "./services/activity-log.js";
 import { createPluginDevWatcher } from "./services/plugin-dev-watcher.js";
 import { createPluginHostServiceCleanup } from "./services/plugin-host-service-cleanup.js";
 import { pluginRegistryService } from "./services/plugin-registry.js";
@@ -527,6 +540,7 @@ export async function createApp(
     serverMetricsEnabled?: boolean;
   },
 ) {
+  assertIsolationSettings({ deploymentMode: opts.deploymentMode, log: logger });
   const app = express();
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
@@ -557,6 +571,10 @@ export async function createApp(
   // Default is unset → Express trusts nothing, which is the only safe choice
   // when the server may be reachable without a known reverse proxy in front.
   applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
+  app.disable("x-powered-by");
+  // After trust-proxy so `req.secure` (HSTS) reflects the operator's proxy setting.
+  app.use(securityHeaders(resolveSecurityHeadersOptions(process.env)));
+  app.use("/api", corsAllowlist(configuredCorsOrigins(process.env)));
   // Browser analytics on Paperclip Cloud only. Mounted before every body
   // parser so PostHog payloads stream through unread; see routes/posthog-proxy.ts.
   const posthogProxy = resolvePostHogProxyMount(process.env);
@@ -670,6 +688,10 @@ export async function createApp(
       resolveSession: opts.resolveSession,
     }),
   );
+  app.use(requireAdminTwoFactor({
+    enabled: opts.deploymentMode === "authenticated"
+      && resolveAuthSecurityConfig({ authDisableSignUp: false, deploymentExposure: opts.deploymentExposure }).requireAdminTwoFactor,
+  }));
   // After the actor middleware on purpose: a valid Cloud control assertion
   // REPLACES whatever actor the request otherwise resolved to, and only on
   // the one endpoint it authorizes (see the middleware for the contract).
@@ -940,6 +962,18 @@ export async function createApp(
     null;
   api.use(costRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(activityRoutes(db));
+  api.use(auditLogRoutes(db));
+  api.use(agentActingUserRoutes(db));
+  api.use(userBudgetRoutes(db));
+  api.use(meRoutes(db));
+  const integrationDelivery = integrationDeliveryService(db, {
+    publicBaseUrl: opts.authPublicBaseUrl ?? process.env.PAPERCLIP_PUBLIC_URL ?? null,
+  });
+  api.use(integrationRoutes(db, {
+    delivery: integrationDelivery,
+    publicBaseUrl: opts.authPublicBaseUrl ?? process.env.PAPERCLIP_PUBLIC_URL ?? null,
+  }));
+  api.use(gitlabRoutes(db, { publicBaseUrl: opts.authPublicBaseUrl ?? process.env.PAPERCLIP_PUBLIC_URL ?? null }));
   api.use(dashboardRoutes(db));
   api.use(attentionRoutes(db, {
     pluginWorkerManager: workerManager,
@@ -1359,6 +1393,23 @@ export async function createApp(
     onError: (err, queue) => logger.error({ err, queue }, "Delivery reconciliation failed"),
   });
   app.locals.deliveryWork = deliveryWork;
+  // Integration framework: webhook events in, task changes out (integrations/integration-delivery.ts).
+  deliveryWork.register(DELIVERY_QUEUES.integrationDelivery, {
+    retryMs: 5_000,
+    run: (signal) => integrationDelivery.run(signal),
+    hasPending: () => integrationDelivery.hasPending(),
+    nextRunAt: () => integrationDelivery.nextRunAt(),
+  });
+  const unregisterIntegrationOutbox = registerActivityObserver((publication) => integrationDelivery.onActivity(publication));
+  // Daily GitLab access re-check (services/gitlab/gitlab-access-sync.ts): a deadline per
+  // instance, no polling.
+  const gitlabAccessSync = gitlabAccessSyncWorker(db);
+  deliveryWork.register(DELIVERY_QUEUES.gitlabAccessSync, {
+    retryMs: 60_000,
+    run: (signal) => gitlabAccessSync.run(signal),
+    hasPending: () => gitlabAccessSync.hasPending(),
+    nextRunAt: () => gitlabAccessSync.nextRunAt(),
+  });
   await scheduler.start(deliveryWork);
   const agentLifecycleDelivery = deliveryWork.register(DELIVERY_QUEUES.agentLifecycle, {
     retryMs: 1_000,
@@ -1519,6 +1570,7 @@ export async function createApp(
       jobCoordinator.stop();
       await finishServiceShutdown(() => resourceLifecycleDelivery.dispose(), async () => {
         importSpoolCleanup.unsubscribe();
+        unregisterIntegrationOutbox();
         await deliveryWork.stop();
         devWatcher?.close();
         viteHtmlRenderer?.dispose();

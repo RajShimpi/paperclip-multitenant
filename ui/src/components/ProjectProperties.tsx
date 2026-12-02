@@ -27,6 +27,8 @@ import { EnvironmentVariablesEditor } from "./environment-variables-editor";
 import { QueryErrorState, useQueryView } from "./QueryView";
 import { Badge } from "@/components/ui/badge";
 import { ProjectAccessMembers } from "./ProjectAccessMembers";
+import { ProjectGitlabLinks } from "./ProjectGitlabLinks";
+import { useCompanyCapabilities } from "@/hooks/useCompanyCapabilities";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./ui/alert-dialog";
 
@@ -218,6 +220,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
   const { selectedCompanyId } = useCompany();
   const { data: privacySession } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
   const { data: privacyAccess } = useQuery({ queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess() });
+  const { capabilities } = useCompanyCapabilities();
   const canManagePrivacy = canManageProjectPrivacy(project, privacySession?.user?.id ?? privacySession?.session?.userId ?? null, privacyAccess);
   const queryClient = useQueryClient();
   const [openProjectConfirmation, setOpenProjectConfirmation] = useState(false);
@@ -514,7 +517,8 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
                 ? "Only access members can discover this project. Tasks shared directly remain readable on their own."
                 : "Everyone in the company can discover this project. Individually private tasks keep their own access rules."}
             </p>
-            {project.visibility === "private" ? <ProjectAccessMembers project={project} canManage={canManagePrivacy} /> : null}
+            <ProjectAccessMembers project={project} canManage={canManagePrivacy || capabilities?.role === "manager"} />
+            <ProjectGitlabLinks project={project} />
           </div>
         </PropertyRow>
         <PropertyRow label={<FieldLabel label="Decision owner" state={fieldState("decision_owner")} />} alignStart>

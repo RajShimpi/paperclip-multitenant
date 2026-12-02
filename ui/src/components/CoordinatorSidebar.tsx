@@ -17,6 +17,12 @@ import { Link, useLocation } from "@/lib/router";
 import { agentRouteRef, projectRouteRef } from "@/lib/utils";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
+import { ScopedMemberNav } from "./ScopedMemberNav";
+import { useCompanyCapabilities } from "@/hooks/useCompanyCapabilities";
+
+function CoordinatorNavItem(props: Parameters<typeof SidebarNavItem>[0]) {
+  return <SidebarNavItem className="design-sidebar-item" {...props} />;
+}
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
 import { SidebarSection } from "./SidebarSection";
 import { TruncatedTextMarqueeProvider } from "./TruncatedText";
@@ -154,6 +160,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const location = useLocation();
   useRecentTaskOpenWarmup({ companyId, userId, tasks: session.isSuccess ? recentTasks : NO_RECENT_TASKS, navigationKey: location.pathname });
   const { openNewIssue } = useDialogActions();
+  const { capabilities } = useCompanyCapabilities();
   const attentionCount = useCoordinatorAttentionCount(companyId);
   const { data: projects } = useQuery({ ...companyProjectsQuery(companyId!), enabled: !!companyId });
   const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agents.data ?? [], destinations,
@@ -188,6 +195,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       <SidebarCompanyMenu showChevron={false} />
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>
     </div>
+    {capabilities?.projectScoped ? (
+      <ScopedMemberNav NavItem={CoordinatorNavItem} className="design-sidebar-navigation" groupClassName="design-sidebar-primary"
+        hasUnreadNotifications={capabilities.hasUnreadNotifications} />
+    ) : (
     <nav className="design-sidebar-navigation" aria-label="Workspace navigation">
       <div className="design-sidebar-primary">
         {newTaskButton}
@@ -235,5 +246,6 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       </SidebarSection></div>}
       {children}
     </nav>
+    )}
   </aside></TruncatedTextMarqueeProvider></FlyoutAppearanceProvider>;
 }

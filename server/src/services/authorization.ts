@@ -38,6 +38,9 @@ import type {
 import {
   LOW_TRUST_REVIEW_PRESET,
   extractAgentMentionIds,
+  isRoleLivePermissionKey,
+  isProjectScopedOrgRole,
+  type ProjectPermissionKey,
   trustPresetSchema,
   lowTrustBoundarySchema,
   lowTrustReviewPresetPolicySchema,
@@ -52,6 +55,8 @@ import {
 import { logger } from "../middleware/logger.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { grantsForHumanRole, normalizeHumanRole } from "./company-member-roles.js";
+import { getAccessRoleMatrix, orgRoleAllows } from "./access-role-matrix.js";
+import { projectRolePermits, projectScopedAgentAccess, resolveUserProjectRole } from "./project-roles.js";
 import { isRunPhaseActive, measureRunPhase, type ExecutionPhase } from "./execution-preparation-timing.js";
 
 function measureWorkspaceAuthorization<T>(phase: Extract<ExecutionPhase, `authorization.${string}`>, work: () => T | Promise<T>): T | Promise<T> {
@@ -638,9 +643,41 @@ function issuePrivacyPrincipal(actor: AuthorizationActor) {
   return null;
 }
 
+/**
+ * True when `userId` holds a project-scoped company role (manager, project_member, viewer)
+ * in the company named by `companyIdColumn`. People with such a role see only the
+ * projects they are assigned to through `project_access_members`, whether a project
+ * is open or private (docs/MULTITENANT_PLAN.md §2.2). Evaluated in SQL so list
+ * queries keep their pushdown.
+ */
+function userIsProjectScopedIn(companyIdColumn: SQL | typeof projects.companyId | typeof issues.companyId, userId: string): SQL<boolean> {
+  return sql<boolean>`exists (
+    select 1 from ${companyMemberships} scoped_cm
+    where scoped_cm.company_id = ${companyIdColumn} and scoped_cm.principal_type = 'user'
+      and scoped_cm.principal_id = ${userId} and scoped_cm.status = 'active'
+      and scoped_cm.membership_role in ('manager', 'project_member', 'viewer'))`;
+}
+
+/**
+ * Isolation (docs/MULTITENANT_PLAN.md, Phase 9): an agent acting for nobody (no responsible
+ * or authorizing person) that is assigned to projects reads only those projects, like a
+ * person with a project-scoped role. Agents assigned to no project stay company-wide tools,
+ * and an agent acting for a person is limited by that person's access instead.
+ */
+function agentIsProjectScopedIn(actor: AuthorizationActor, companyIdColumn: SQL | typeof projects.companyId | typeof issues.companyId): SQL<boolean> {
+  if (actor.type !== "agent" || !actor.agentId || actor.onBehalfOfUserId || actor.authorizingUserId) return sql<boolean>`false`;
+  return sql<boolean>`exists (
+    select 1 from ${projectAccessMembers} scoped_pm
+    where scoped_pm.company_id = ${companyIdColumn} and scoped_pm.subject_type = 'agent'
+      and scoped_pm.subject_id = ${actor.agentId})`;
+}
+
 function projectPrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
   const principal = issuePrivacyPrincipal(actor);
-  return sql<boolean>`(${projects.visibility} = 'open' or ${principal ? sql`exists (
+  const scoped = principal?.type === "user"
+    ? userIsProjectScopedIn(projects.companyId, principal.id)
+    : agentIsProjectScopedIn(actor, projects.companyId);
+  return sql<boolean>`((${projects.visibility} = 'open' and not ${scoped}) or ${principal ? sql`exists (
     select 1 from ${projectAccessMembers} m where m.company_id = ${projects.companyId}
       and m.project_id = ${projects.id} and m.subject_type = ${principal.type}
       and m.subject_id = ${principal.id})` : sql`false`})`;
@@ -676,10 +713,15 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
       and g.subject_type = ${principal.type} and g.subject_id = ${principal.id}
       and g.revoked_at is null
   )` : sql`false`;
+  // Project-scoped company roles: membership of the task's project counts for
+  // open projects too, and nothing is readable just for being unrestricted.
+  const scopedUser = principal?.type === "user" ? principal.id : null;
+  const scopedForTask = scopedUser ? userIsProjectScopedIn(issues.companyId, scopedUser) : agentIsProjectScopedIn(actor, issues.companyId);
+  const scopedForAncestor = scopedUser ? userIsProjectScopedIn(sql`n.company_id`, scopedUser) : agentIsProjectScopedIn(actor, sql`n.company_id`);
   const projectMember = principal ? sql`exists (
     select 1 from ${projectAccessMembers} m
     join ${projects} p on p.id = m.project_id and p.company_id = m.company_id
-    where p.id = n.project_id and p.company_id = n.company_id and p.visibility = 'private'
+    where p.id = n.project_id and p.company_id = n.company_id and (p.visibility = 'private' or ${scopedForAncestor})
       and m.subject_type = ${principal.type} and m.subject_id = ${principal.id}
   )` : sql`false`;
   // A standalone open task without a project has no restricted ancestor.
@@ -687,7 +729,7 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
   // privacy and delegated principals. This avoids one recursive walk per row
   // in large readable-child aggregates.
   return sql<boolean>`((${issues.visibility} = 'open'
-    and ${issues.privacyParentIssueId} is null and ${issues.projectId} is null) or exists (
+    and ${issues.privacyParentIssueId} is null and ${issues.projectId} is null and not ${scopedForTask}) or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
@@ -708,12 +750,12 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     )
     select 1 from privacy_ancestors n
     where ${implicit} or ${grant} or ${projectMember}
-      or not exists (
+      or (not ${scopedForTask} and not exists (
         select 1 from privacy_ancestors restricted
         left join projects private_project on private_project.id = restricted.project_id
           and private_project.company_id = restricted.company_id
         where restricted.visibility = 'private' or private_project.visibility = 'private'
-      )
+      ))
   ))`;
 }
 
@@ -1081,6 +1123,19 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           reason: "allow_role_default",
           explanation: `Allowed by the ${membership.membershipRole ?? "operator"} membership role.`,
         });
+      }
+      // Governance keys are evaluated live from the role matrix (access_role_permissions),
+      // so they apply to existing members without materialized grant rows.
+      if (input.principalType === "user" && isRoleLivePermissionKey(input.permissionKey)) {
+        const matrix = await getAccessRoleMatrix(db);
+        const role = normalizeHumanRole(membership.membershipRole, "operator");
+        if (orgRoleAllows(matrix, role, input.permissionKey)) {
+          return allow({
+            action: input.action,
+            reason: "allow_role_default",
+            explanation: `Allowed by the ${role} role's permission matrix.`,
+          });
+        }
       }
       return deny({
         action: input.action,
@@ -2221,6 +2276,23 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           });
         }
       }
+      // The owner reads their agent's settings and edits its instructions anywhere; settings
+      // changes only through the vetted agent edit (PATCH /agents/:id checks the fields).
+      if (
+        (input.action === "agent_config:read" || input.action === "agent_instructions:update"
+          || (input.action === "agent_config:update" && scopeBoolean(input.scope, "personalOwnerEdit")))
+        && input.resource.type === "agent" && input.resource.agentId
+        && await personalAgentOwner(companyId, input.resource.agentId) === input.actor.userId
+      ) {
+        const membership = await getActiveMembership(companyId, "user", input.actor.userId);
+        if (membership && membership.membershipRole !== "viewer") {
+          return allow({
+            action: input.action,
+            reason: "allow_self",
+            explanation: "Allowed because this is the person's own personal agent.",
+          });
+        }
+      }
       if (input.action === "agent_config:read") {
         return decideWithAgentConfigReadGrant("user", input.actor.userId);
       }
@@ -2977,6 +3049,21 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
     }
     if (
+      intersectedDecision.allowed
+      && intersectedDecision.reason !== "allow_instance_admin"
+      && intersectedDecision.reason !== "allow_local_board"
+    ) {
+      const projectRoleDenial = await measureWorkspaceAuthorization("authorization.project_role", async () =>
+        (await decideProjectRoleWrite(input)) ?? (await decideProjectScopedAgent(input)));
+      if (projectRoleDenial) return projectRoleDenial;
+    }
+    // A person's agent is theirs alone; this holds for the instance admin too (decision of
+    // 2026-12-02). Only the single-user local board, which has no other people, skips it.
+    if (intersectedDecision.allowed && intersectedDecision.reason !== "allow_local_board") {
+      const personalDenial = await measureWorkspaceAuthorization("authorization.project_role", () => decidePersonalAgent(input));
+      if (personalDenial) return personalDenial;
+    }
+    if (
       input.action === "project:read"
       && input.resource.type === "project"
       && input.resource.projectId
@@ -3093,7 +3180,145 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return [...ids];
   }
 
+  /**
+   * Project-scoped company roles (manager, member, viewer) may change tasks inside
+   * a project only when their project role allows it. A project viewer reads but
+   * does not write. The same limit applies to an agent acting for such a person.
+   * Returns a denial, or null when the project role does not restrict the action.
+   */
+  async function decideProjectRoleWrite(input: {
+    actor: AuthorizationActor;
+    action: AuthorizationAction;
+    resource: AuthorizationResource;
+  }): Promise<AuthorizationDecision | null> {
+    const permission = PROJECT_ROLE_WRITE_ACTIONS[input.action as keyof typeof PROJECT_ROLE_WRITE_ACTIONS];
+    if (!permission || input.resource.type !== "issue") return null;
+    const actor = input.actor;
+    const userIds = actor.type === "board"
+      ? (actor.source === "local_implicit" || !actor.userId ? [] : [actor.userId])
+      : actor.type === "agent"
+        ? [...new Set([actor.onBehalfOfUserId, actor.authorizingUserId].filter((id): id is string => !!id))]
+        : [];
+    if (userIds.length === 0) return null;
+    const resource = input.resource;
+    let projectId = resource.projectId ?? null;
+    if (!projectId && resource.issueId) projectId = (await loadIssue(resource.issueId))?.projectId ?? null;
+    if (!projectId && resource.parentIssueId) projectId = (await loadIssue(resource.parentIssueId))?.projectId ?? null;
+    if (!projectId) return null;
+    for (const userId of userIds) {
+      // Most writers hold company-wide roles; the session's memberships answer that without a query.
+      const knownMemberships = actor.type === "board" && actor.userId === userId ? actor.memberships
+        : actor.type === "agent" && actor.onBehalfOfUserId === userId ? actor.onBehalfOfMemberships : undefined;
+      const knownRole = knownMemberships?.find((membership) => membership.companyId === resource.companyId)?.membershipRole;
+      if (knownRole && !isProjectScopedOrgRole(knownRole)) continue;
+      const resolution = await resolveUserProjectRole(db, { companyId: resource.companyId, projectId, userId });
+      if (!resolution.projectScoped) continue;
+      if (!resolution.projectRole) {
+        return deny({
+          action: input.action,
+          reason: "deny_project_private",
+          explanation: "The project is not assigned to this person.",
+        });
+      }
+      if (!(await projectRolePermits(db, resolution.projectRole, permission))) {
+        return deny({
+          action: input.action,
+          reason: "deny_missing_grant",
+          explanation: `The ${resolution.projectRole} project role cannot change tasks in this project.`,
+        });
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Agents for people with a project-scoped company role (docs/MULTITENANT_PLAN.md §2.4):
+   * they see agents of their own projects (and agents that act for them), and wake,
+   * configure or instruct them only when their project role allows invoking agents.
+   * Another project's agent is hidden (404), exactly like a missing one.
+   */
+  async function personalAgentOwner(companyId: string, agentId: string): Promise<string | null> {
+    const [row] = await db.select({ owner: agents.personalOwnerUserId }).from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+    return row?.owner ?? null;
+  }
+
+  /**
+   * A Member's personal agent (decisions of 2026-12-02) belongs to that Member alone: nobody
+   * else may see, run, configure or give it work, not coworkers, not managers, not company
+   * owners or admins or the instance admin, even on a shared project. An agent may only
+   * reach it when it works for the owner, or when it is the personal agent itself. Anyone
+   * who may edit a task can still use "Stop agent" on it.
+   */
+  async function decidePersonalAgent(input: {
+    actor: AuthorizationActor;
+    action: AuthorizationAction;
+    resource: AuthorizationResource;
+  }): Promise<AuthorizationDecision | null> {
+    const resource = input.resource;
+    const targetAgentId = resource.type === "agent" ? resource.agentId
+      : resource.type === "issue" && (input.action === "tasks:assign" || input.action === "project:write_workspace") ? resource.assigneeAgentId
+      : null;
+    if (!targetAgentId) return null;
+    const owner = await personalAgentOwner(resource.companyId, targetAgentId);
+    if (!owner) return null;
+    const actor = input.actor;
+    if (actor.type === "board") {
+      if (actor.userId && actor.userId === owner) return null;
+    } else if (actor.type === "agent") {
+      if (actor.agentId === targetAgentId) return null;
+      if (actor.onBehalfOfUserId === owner || actor.authorizingUserId === owner) return null;
+    }
+    const readOnly = input.action === "agent:read" || input.action === "agent_config:read";
+    return deny({
+      action: input.action,
+      reason: readOnly ? "deny_project_private" : "deny_missing_grant",
+      explanation: "This is someone else's personal agent. Only its owner can use it.",
+    });
+  }
+
+  async function decideProjectScopedAgent(input: {
+    actor: AuthorizationActor;
+    action: AuthorizationAction;
+    resource: AuthorizationResource;
+  }): Promise<AuthorizationDecision | null> {
+    if (input.resource.type !== "agent" || !input.resource.agentId) return null;
+    const readAction = input.action === "agent:read" || input.action === "agent_config:read";
+    const invokeAction = input.action === "agent:wake" || input.action === "agent_config:update" || input.action === "agent_instructions:update";
+    if (!readAction && !invokeAction) return null;
+    const actor = input.actor;
+    if (actor.type !== "board" || !actor.userId || actor.source === "local_implicit") return null;
+    const companyId = input.resource.companyId;
+    const role = actor.memberships?.find((membership) => membership.companyId === companyId)?.membershipRole
+      ?? (await getActiveMembership(companyId, "user", actor.userId))?.membershipRole;
+    if (!isProjectScopedOrgRole(role)) return null;
+    const access = await projectScopedAgentAccess(db, { companyId, userId: actor.userId, agentId: input.resource.agentId });
+    if (!access.visible) {
+      return deny({ action: input.action, reason: "deny_project_private", explanation: "The agent works on projects this person is not assigned to." });
+    }
+    if (invokeAction && !access.canInvoke) {
+      return deny({ action: input.action, reason: "deny_missing_grant", explanation: "This person's project role cannot run or change this agent." });
+    }
+    return null;
+  }
+
+  /**
+   * `can(actor, action, resource)`: the single authorization entry point named
+   * in docs/MULTITENANT_PLAN.md §2.2. It is `decide()` plus whether a denial must
+   * hide the resource: a resource the actor may not know exists gets a 404, never a 403.
+   */
+  async function can(
+    actor: AuthorizationActor,
+    action: AuthorizationAction,
+    resource: AuthorizationResource,
+    scope?: Record<string, unknown> | null,
+  ): Promise<CanDecision> {
+    const decision = await decide({ actor, action, resource, scope });
+    return { ...decision, hide: !decision.allowed && HIDDEN_DENIAL_REASONS.has(decision.reason) };
+  }
+
   return {
+    can,
     decide,
     decideReads,
     decideReadsForActors,
@@ -3101,6 +3326,26 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     decidePrincipalGrant,
   };
 }
+
+/** Task-changing actions and the project permission a project-scoped person needs for them. */
+const PROJECT_ROLE_WRITE_ACTIONS = {
+  "issue:mutate": "project:issues_write",
+  "issue:comment": "project:issues_write",
+  "tasks:assign": "project:issues_write",
+  "project:write_workspace": "project:issues_write",
+} as const satisfies Partial<Record<AuthorizationAction, ProjectPermissionKey>>;
+
+/** Denials where the actor is not allowed to learn the resource exists: answered with 404. */
+export const HIDDEN_DENIAL_REASONS: ReadonlySet<AuthorizationDecision["reason"]> = new Set([
+  "deny_unauthenticated",
+  "deny_company_boundary",
+  "deny_missing_membership",
+  "deny_issue_private",
+  "deny_project_private",
+  "deny_dashboard_conversation_private",
+]);
+
+export type CanDecision = AuthorizationDecision & { hide: boolean };
 
 /** Protect disclosure of workspace records and their task-derived app metadata.
  * Filesystem execution and task-bound file roots use current task access instead. */

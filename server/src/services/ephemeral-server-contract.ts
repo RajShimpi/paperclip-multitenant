@@ -140,7 +140,7 @@ export async function readEphemeralServerDataEligibility(db: Db, options: { purp
   };
   await check("agent_files", "agent_files_require_migration", async () => {
     const [missingFiles] = await db.select({ id: agents.id }).from(agents).leftJoin(agentFileRoots,
-      and(eq(agentFileRoots.companyId, agents.companyId), eq(agentFileRoots.agentId, agents.id)))
+      and(eq(agentFileRoots.companyId, agents.companyId), eq(agentFileRoots.agentId, agents.id), eq(agentFileRoots.homeKey, "")))
       .where(isNull(agentFileRoots.agentId)).limit(1);
     return Boolean(missingFiles);
   });

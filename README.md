@@ -1,3 +1,241 @@
+# Paperclip — multi-tenant edition
+
+This repository is a fork of [Paperclip](https://github.com/paperclipai/paperclip), extended into a multi-tenant platform:
+
+- **Private by default:** each person sees only their own projects and their own agents.
+- **Per-person GitLab:** each person's GitLab token decides which projects they get, and agents act with their owner's access.
+- **Safe code changes:** every task gets its own Git branch, and code is refreshed from GitLab before each run.
+- **Integrations:** Plane, Zammad, Crisp, Microsoft Teams, Outlook and WhatsApp.
+
+The operator guide is [`docs/MULTITENANT.md`](docs/MULTITENANT.md), and the design notes are in [`docs/MULTITENANT_PLAN.md`](docs/MULTITENANT_PLAN.md). The original Paperclip README follows after this section.
+
+**Setup guide**
+
+1. [Requirements](#1-requirements)
+2. [Get the code](#2-get-the-code)
+3. [Run locally](#3-run-locally)
+4. [Demo data](#4-demo-data)
+5. [Run with Docker Compose](#5-run-with-docker-compose)
+6. [Deploy on Dokploy](#6-deploy-on-dokploy)
+7. [Environment variables](#7-environment-variables)
+8. [First admin and first steps](#8-first-admin-and-first-steps)
+9. [Database migrations and rollback](#9-database-migrations-and-rollback)
+10. [Tests](#10-tests)
+11. [Updating from upstream Paperclip](#11-updating-from-upstream-paperclip)
+12. [Troubleshooting](#12-troubleshooting)
+
+## 1. Requirements
+
+| Tool | Version | Notes |
+| --- | --- | --- |
+| Node.js | 24.11 or newer | `node -v` |
+| pnpm | 9.15.4 | `corepack enable` installs the right one |
+| Git | 2.40 or newer | Agents use partial clones and worktrees |
+| PostgreSQL | 17 | Optional locally: an embedded Postgres starts when `DATABASE_URL` is not set |
+| Docker | 24 or newer | Only for Docker Compose or Dokploy |
+| `claude` / `codex` CLI | latest | Only to run Claude Code or Codex agents outside Docker; the Docker image includes both |
+
+Building the Docker image needs about 8 GB of RAM: Node gets a 4 GB heap, and a Rust component is compiled.
+
+## 2. Get the code
+
+```sh
+git clone https://github.com/RajShimpi/paperclip-multitenant.git
+cd paperclip-multitenant
+pnpm install
+node scripts/agent-preflight.mjs
+```
+
+## 3. Run locally
+
+**Quick single-user mode** (no login, embedded database), at http://localhost:3100:
+
+```sh
+pnpm dev
+```
+
+**Multi-user mode** (login, roles, GitLab), the way the demo runs:
+
+1. Create `server/.env` (Git ignores it) with stable secrets:
+
+   ```dotenv
+   PAPERCLIP_DEPLOYMENT_MODE=authenticated
+   PAPERCLIP_DEPLOYMENT_EXPOSURE=private
+   PAPERCLIP_PUBLIC_URL=http://localhost:3100
+   BETTER_AUTH_SECRET=<openssl rand -hex 32>
+   PAPERCLIP_TOOL_ACTION_SIGNING_SECRET=<openssl rand -hex 32>
+   PAPERCLIP_MIGRATION_AUTO_APPLY=true
+   PAPERCLIP_UI_DEV_MIDDLEWARE=true
+   PAPERCLIP_EMAIL_TRANSPORT=outbox
+   PAPERCLIP_EMAIL_OUTBOX_DIR=./.outbox
+   PORT=3100
+   ```
+
+   `PAPERCLIP_EMAIL_TRANSPORT=outbox` writes emails (invites, email confirmation) as files in `server/.outbox` instead of sending them. Use SMTP for real emails (see section 7).
+
+2. Start the server:
+
+   ```sh
+   cd server
+   set -a; . ./.env; set +a
+   pnpm exec tsx src/index.ts
+   ```
+
+3. Open http://localhost:3100, create an account, then choose **Claim this instance** to become the first admin.
+
+To open it from other machines on the office network, set `PAPERCLIP_PUBLIC_URL=http://<this-machine-ip>:3100` and allow the port in the firewall, for example `sudo ufw allow from 192.168.0.0/24 to any port 3100 proto tcp`.
+
+## 4. Demo data
+
+```sh
+pnpm db:seed:multitenant
+```
+
+This creates the organization "Acme (demo)" with an owner, members, a viewer, projects and agents. The seed prints the logins it created; keep them private.
+
+## 5. Run with Docker Compose
+
+`docker/docker-compose.yml` runs PostgreSQL 17 and Paperclip together.
+
+```sh
+cd docker
+cat > .env <<'ENV'
+BETTER_AUTH_SECRET=<openssl rand -hex 32>
+PAPERCLIP_TOOL_ACTION_SIGNING_SECRET=<openssl rand -hex 32>
+PAPERCLIP_PUBLIC_URL=http://<server-ip>:3100
+ENV
+chmod 600 .env
+docker compose up -d --build
+```
+
+Paperclip listens on port 3100. Its data (repository copies, agent workspaces, logs, uploads) lives in the `paperclip-data` volume, and the database in `pgdata`. Back up both.
+
+## 6. Deploy on Dokploy
+
+1. **DNS.** Point a name such as `paperclip.example.com` at the Dokploy server.
+2. **Project.** In Dokploy, create a project, for example "Paperclip".
+3. **Database.** Add **PostgreSQL 17**, and copy its internal connection URL.
+4. **Application.**
+   - Source: this repository, branch `main`.
+   - Build type: **Dockerfile**, path `Dockerfile`, build context the repository root.
+   - Port: 3100.
+5. **Volume.** Mount a named volume at **`/paperclip`**. It holds repository copies, agent workspaces, run logs and uploads, and must survive redeploys.
+6. **Domain.** Add your hostname on port 3100 with HTTPS (Let's Encrypt). GitLab and the integrations need this public HTTPS address for their webhooks.
+7. **Environment.** Set the variables below. Generate each secret once with `openssl rand -hex 32` and never change it afterwards.
+
+   ```dotenv
+   DATABASE_URL=postgresql://paperclip:<db-password>@<dokploy-postgres-host>:5432/paperclip
+   PAPERCLIP_PUBLIC_URL=https://paperclip.example.com
+   PAPERCLIP_DEPLOYMENT_MODE=authenticated
+   PAPERCLIP_DEPLOYMENT_EXPOSURE=public
+   PAPERCLIP_MIGRATION_AUTO_APPLY=true
+   BETTER_AUTH_SECRET=<random 64 hex>
+   PAPERCLIP_TOOL_ACTION_SIGNING_SECRET=<random 64 hex>
+   PAPERCLIP_SECRETS_MASTER_KEY=<random 64 hex>
+   PAPERCLIP_AUTH_SIGNUP_MODE=invite_only
+   PAPERCLIP_AUTH_REQUIRE_ADMIN_2FA=true
+   PAPERCLIP_EMAIL_TRANSPORT=smtp
+   PAPERCLIP_SMTP_URL=smtps://<user>:<password>@<smtp-host>:465
+   PAPERCLIP_EMAIL_FROM="Paperclip <noreply@yourdomain>"
+   ```
+
+8. **Deploy.** The database migrations apply automatically on start. Without `PAPERCLIP_MIGRATION_AUTO_APPLY=true` the server refuses to start against an old schema.
+9. **Back up.** Schedule PostgreSQL backups in Dokploy, back up the `/paperclip` volume, and store the three secrets in a password manager.
+   - Losing `PAPERCLIP_SECRETS_MASTER_KEY` makes every stored GitLab token, AI key and integration credential unreadable.
+   - Changing `BETTER_AUTH_SECRET` signs everyone out.
+
+For an office-network-only deployment, use `PAPERCLIP_DEPLOYMENT_EXPOSURE=private` instead.
+
+## 7. Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | embedded Postgres | PostgreSQL connection |
+| `PAPERCLIP_PUBLIC_URL` | — | The one public address; also used for sign-in callbacks and invite links |
+| `PAPERCLIP_DEPLOYMENT_MODE` / `PAPERCLIP_DEPLOYMENT_EXPOSURE` | `authenticated` / `private` in Docker | Login required; `public` for internet-facing |
+| `BETTER_AUTH_SECRET` | — | Signs sessions. Required and must stay stable |
+| `PAPERCLIP_TOOL_ACTION_SIGNING_SECRET` | — | Signs approval-gated tool actions |
+| `PAPERCLIP_SECRETS_MASTER_KEY` | a key file in the data folder | Encrypts every stored credential. Set it and back it up |
+| `PAPERCLIP_MIGRATION_AUTO_APPLY` | off | Apply database migrations on start |
+| `PAPERCLIP_AUTH_SIGNUP_MODE` | `invite_only` | `invite_only`, `open` or `disabled` |
+| `PAPERCLIP_AUTH_REQUIRE_EMAIL_VERIFICATION` | on when email is configured | New accounts confirm their email |
+| `PAPERCLIP_AUTH_REQUIRE_ADMIN_2FA` | `true` | Owners and admins must use two-factor |
+| `PAPERCLIP_SESSION_IDLE_HOURS` / `PAPERCLIP_SESSION_MAX_DAYS` | `12` / `7` | Session lifetime |
+| `PAPERCLIP_INVITE_TTL_HOURS` | `168` | How long invite links work |
+| `PAPERCLIP_EMAIL_TRANSPORT` | none | `smtp` to send emails, `outbox` to write them to files |
+| `PAPERCLIP_SMTP_URL`, `PAPERCLIP_EMAIL_FROM` | — | SMTP server and verified sender address |
+| `PAPERCLIP_RLS` | `auto` | Database row-level security |
+| `PAPERCLIP_MULTITENANT_STRICT` | `false` | Refuse to start when a setting weakens isolation |
+| `PAPERCLIP_GITLAB_ALLOW_HTTP` | `false` | Allow a GitLab server on plain `http` |
+| `PAPERCLIP_INTEGRATIONS_ALLOW_HTTP` | `false` | Allow integration services on plain `http` (local testing only) |
+| `PAPERCLIP_GIT_CLONE_MAX_BLOB_SIZE` | `1m` | First repository download skips larger old files; `off` for a full clone |
+| `PAPERCLIP_GIT_AUTO_UPDATE` | `on` | Fast-forward project copies to the latest pushed code before each run |
+
+`.env.example` lists every variable with comments.
+
+## 8. First admin and first steps
+
+1. **First admin.**
+   - On a private deployment: sign up and choose **Claim this instance**.
+   - On a public deployment: open a terminal in the app container and run `pnpm paperclipai auth bootstrap-ceo`. It prints a one-time admin invite link.
+2. **Isolated workspaces.** Turn on the instance's experimental **isolated workspaces** setting, so each task gets its own worktree and branch.
+3. **GitLab.**
+   - Under **Settings → Security → GitLab**, connect your GitLab server.
+   - Import projects. Imported projects automatically use one branch per task (`paperclip/<task id>-<title>`).
+4. **People.** Invite them by email with a role. Each person then saves their own GitLab personal access token under **My GitLab**, with the `api` scope (or `read_api` **and** `write_repository`). Their projects appear automatically.
+5. **AI.**
+   - An admin adds AI connections under **Settings → Connections**.
+   - Members create their own agent from **My agents → New agent**, with a connection an admin shared or their own API key.
+6. **Work.** Create tasks inside a project, then assign them to an agent. A task with no project has no repository.
+7. **GitLab protection.** In GitLab, protect `main`, so agents' branches reach it only through merge requests.
+
+## 9. Database migrations and rollback
+
+```sh
+pnpm db:migrate                                                   # apply pending migrations
+pnpm db:generate                                                  # after editing packages/db/src/schema
+pnpm --filter @paperclipai/db rollback <migration tag> --confirm   # roll back to a tag
+pnpm db:backup                                                    # back up the database
+```
+
+Migrations 0512–0527 belong to the multi-tenant work, and each has a down script in `packages/db/src/migrations-down/`.
+
+## 10. Tests
+
+```sh
+pnpm verify                                                       # tests affected by your changes
+cd server && pnpm exec vitest run src/__tests__/personal-agents.test.ts
+cd ui && pnpm typecheck
+cd server && node scripts/typecheck-layers.mjs                    # server typecheck (slow)
+```
+
+Tests start their own embedded Postgres. On machines with little memory, run test files a few at a time.
+
+## 11. Updating from upstream Paperclip
+
+```sh
+git remote add upstream https://github.com/paperclipai/paperclip.git   # once
+git fetch upstream
+git merge upstream/master
+```
+
+Resolve conflicts, then run the migrations check (`cd packages/db && pnpm check:migrations`) and the tests.
+
+## 12. Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| Other machines cannot open the app | The firewall blocks the port. Allow it (see section 3), and set `PAPERCLIP_PUBLIC_URL` to the address people use |
+| Sign-up waits for an email that never arrives | Email confirmation is on but no SMTP is set. Configure SMTP, or read the link from the outbox folder |
+| GitLab rejected the token | It lacks the `api` scope (or `read_api` + `write_repository`), has expired, or cannot see the linked projects |
+| The agent says the workspace is empty and asks for a repository | The task has no project. Create the task inside the project |
+| The first agent run waits several minutes | The first download of a large repository. Later runs reuse the copy; `PAPERCLIP_GIT_CLONE_MAX_BLOB_SIZE` keeps it small |
+| "Invalid reporting chain" on an agent | Its manager was terminated. Edit the agent and clear or change "Reports to" |
+| Server refuses to start: stale schema | Set `PAPERCLIP_MIGRATION_AUTO_APPLY=true` or run `pnpm db:migrate` |
+
+---
+
+
 <p align="center">
   <img src="doc/assets/banner.jpg" alt="Paperclip is the app people use to manage AI agents for work." width="720" />
 </p>

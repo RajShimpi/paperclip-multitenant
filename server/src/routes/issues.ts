@@ -11,7 +11,7 @@ import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-noti
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { readInboxMine } from "../services/inbox-mine-read.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
-import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
+import { INBOX_MINE_ISSUE_STATUS_FILTER, isProjectScopedOrgRole, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { parseObject } from "../adapters/utils.js";
@@ -360,7 +360,10 @@ import {
   type IssueParentDepthPolicy,
   type ParentPlacement,
 } from "../services/issue-hierarchy.js";
+import { projectRolePermits, resolveUserProjectRole } from "../services/project-roles.js";
+import { agentDefaultActingUserId, decideActingUserAccess, effectiveActingUserId } from "../services/heartbeat/acting-user-access.js";
 import {
+  HIDDEN_DENIAL_REASONS,
   authorizationDeniedDetails,
   issueReadSqlCondition,
   projectReadSqlCondition,
@@ -5370,6 +5373,46 @@ export function issueRoutes(
     });
   }
 
+  /**
+   * People with a project-scoped company role (manager, member, viewer) change a
+   * task only when their project role allows it (authorization.decide applies the
+   * project role). Everyone else keeps the default-open board write path, with no
+   * extra query.
+   */
+  async function assertBoardProjectRoleWrite(
+    req: Request,
+    res: Response,
+    issue: Parameters<typeof decideIssueAccess>[1],
+    action: "issue:mutate" | "issue:comment",
+  ) {
+    if (req.actor.type !== "board" || req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+    const role = req.actor.memberships?.find((membership) => membership.companyId === issue.companyId)?.membershipRole;
+    if (!isProjectScopedOrgRole(role)) return true;
+    const decision = await decideIssueAccess(req, issue, action);
+    if (decision.allowed) return true;
+    if (HIDDEN_DENIAL_REASONS.has(decision.reason)) {
+      res.status(404).json(issueNotFoundBody(req));
+      return false;
+    }
+    res.status(403).json({ error: "Your project role does not allow changing this task", code: "project_role_denied", reason: decision.reason });
+    return false;
+  }
+
+  /** The creation form of assertBoardProjectRoleWrite: a new task in `projectId` needs project:issues_write. */
+  async function assertBoardProjectRoleCreate(req: Request, res: Response, companyId: string, projectId: string) {
+    if (req.actor.type !== "board" || !req.actor.userId || req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+    const role = req.actor.memberships?.find((membership) => membership.companyId === companyId)?.membershipRole;
+    if (!isProjectScopedOrgRole(role)) return true;
+    const resolution = await resolveUserProjectRole(db, { companyId, projectId, userId: req.actor.userId });
+    if (!resolution.projectRole) {
+      res.status(404).json({ error: "Project not found" });
+      return false;
+    }
+    if (await projectRolePermits(db, resolution.projectRole, "project:issues_write")) return true;
+    res.status(403).json({ error: "Your project role does not allow creating tasks here", code: "project_role_denied" });
+    return false;
+  }
+
   async function canUseIssueBreakGlass(req: Request, issue: { companyId: string }) {
     if (req.actor.type !== "board" || !req.actor.userId) return false;
     return db
@@ -5871,6 +5914,7 @@ export function issueRoutes(
     },
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
+    if (!(await assertBoardProjectRoleWrite(req, res, issue, "issue:comment"))) return false;
     if (req.actor.type !== "agent") return true;
     await assertAgentInteraction(db, { companyId: issue.companyId, actorAgentId: req.actor.agentId,
       operation: "comment", issueId: issue.id,
@@ -5961,6 +6005,30 @@ export function issueRoutes(
     return rows.filter((_, index) => decisions[index]?.allowed);
   }
 
+  /**
+   * The parent chain the actor may see: ancestors are checked with the same task-read
+   * decision, and the chain stops at the first one the actor cannot read. A task in a
+   * project the actor is on can have a parent in a project they are not on, and that
+   * parent (and everything above it) must not leak through the child.
+   */
+  async function visibleAncestors<T extends { id: string; projectId: string | null; status: string; assigneeAgentId: string | null }>(
+    req: Request,
+    companyId: string,
+    ancestors: T[],
+  ): Promise<T[]> {
+    if (ancestors.length === 0) return ancestors;
+    const decisions = await access.decideReads(req.actor, ancestors.map((ancestor) => ({
+      type: "issue" as const,
+      companyId,
+      issueId: ancestor.id,
+      projectId: ancestor.projectId,
+      assigneeAgentId: ancestor.assigneeAgentId,
+      status: ancestor.status,
+    })));
+    const firstHidden = decisions.findIndex((decision) => !decision?.allowed);
+    return firstHidden === -1 ? ancestors : ancestors.slice(0, firstHidden);
+  }
+
   async function actorCanReadCompanyScope(req: Request, companyId: string) {
     const decision = await access.decide({
       actor: req.actor,
@@ -6009,6 +6077,7 @@ export function issueRoutes(
     options: { allowVisibleIssueWrite?: boolean } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
+    if (!(await assertBoardProjectRoleWrite(req, res, issue, "issue:mutate"))) return false;
     if (req.actor.type !== "agent") return true;
     const actorAgentId = req.actor.agentId;
     if (!actorAgentId) {
@@ -9550,7 +9619,7 @@ export function issueRoutes(
       activeRecoveryAction,
     ] = await Promise.all([
       resolveIssueProjectAndGoal(issue),
-      svc.getAncestors(issue.id),
+      svc.getAncestors(issue.id).then((ancestors) => visibleAncestors(req, issue.companyId, ancestors)),
       svc.getCommentCursor(issue.id),
       wakeCommentId ? svc.getComment(wakeCommentId) : null,
       svc.getRelationSummaries(issue.id),
@@ -9894,7 +9963,7 @@ export function issueRoutes(
       createdFrom,
     ] = await Promise.all([
       timing.time("project_goal", () => resolveIssueProjectAndGoal(issue, { workspaceProvider: false })),
-      timing.time("ancestors", () => svc.getAncestors(issue.id, { parentId: issue.parentId })),
+      timing.time("ancestors", async () => visibleAncestors(req, issue.companyId, await svc.getAncestors(issue.id, { parentId: issue.parentId }))),
       timing.time("mentions", () => svc.findMentionedProjectIds(issue.id, { includeCommentBodies: false, issue })),
       timing.time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
       timing.time("relations", () => svc.getRelationSummaries(issue.id, { companyId: issue.companyId })),
@@ -13232,6 +13301,9 @@ export function issueRoutes(
         },
       );
       if (!sanitizedBody) return;
+      // Project-scoped people create tasks only in projects where their role allows writes.
+      if (typeof sanitizedBody.projectId === "string"
+        && !(await assertBoardProjectRoleCreate(req, res, companyId, sanitizedBody.projectId))) return;
       const {
         watchdogDiscovery: rawWatchdogDiscovery,
         onboardingFirstTask: rawOnboardingFirstTask,
@@ -17418,6 +17490,22 @@ export function issueRoutes(
       ) {
         res.status(403).json({ error: "Agent can only checkout as itself" });
         return;
+      }
+
+      // Checkout re-verifies the person the agent acts for, as run start does: still a
+      // member, still on this project, and (for GitLab-linked projects) still connected.
+      {
+        const [checkoutAgent] = await db.select({ actingUserId: agents.actingUserId, createdByUserId: agents.createdByUserId }).from(agents)
+          .where(and(eq(agents.id, req.body.agentId), eq(agents.companyId, issue.companyId)));
+        const actingUserId = effectiveActingUserId({
+          responsibleUserId: (req.actor.type === "agent" ? req.actor.onBehalfOfUserId : null) ?? issue.responsibleUserId ?? null,
+          agentActingUserId: checkoutAgent ? agentDefaultActingUserId(checkoutAgent) : null,
+        });
+        const actingAccess = await decideActingUserAccess(db, { companyId: issue.companyId, actingUserId, projectId: issue.projectId ?? null });
+        if (!actingAccess.ok) {
+          res.status(403).json({ error: actingAccess.message, code: "acting_user_access_denied", reason: actingAccess.reason });
+          return;
+        }
       }
 
       if (issue.assigneeAgentId !== req.body.agentId) {

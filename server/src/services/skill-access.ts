@@ -15,6 +15,14 @@ export function withSkillActor<T>(actor: AuthorizationActor, operation: () => T)
 }
 export const skillAccessRequestContext: RequestHandler = (req, _res, next) => withSkillActor(req.actor, next);
 
+// Isolation (docs/MULTITENANT_PLAN.md, Phase 9): while a run prepares its skills, skills that
+// come from a project's skill source are limited to the run's own project, not every
+// project the agent or its person can read. Company-wide skills are unaffected.
+const runProjectScopes = new AsyncLocalStorage<{ projectId: string | null }>();
+export function withRunProjectSkillScope<T>(projectId: string | null, operation: () => T): T {
+  return runProjectScopes.run({ projectId }, operation);
+}
+
 export function skillAccessService(db: Db, actor = currentSkillActor()) {
   function canReadCompany(companyId: string) {
     return actor?.type !== 'none' && !(actor?.type === 'agent' && actor.companyId !== companyId)
@@ -25,12 +33,14 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
     const bindings = await db.select({ sourceId: projectSkillSources.sourceId, projectId: projectSkillSources.projectId })
       .from(projectSkillSources).where(and(eq(projectSkillSources.companyId, companyId), isNotNull(projectSkillSources.sourceId),
         ...(sourceId ? [eq(projectSkillSources.sourceId, sourceId)] : [])));
-    if (!actor) return bindings;
+    const runScope = runProjectScopes.getStore();
+    const inRunProject = runScope ? bindings.filter(binding => binding.projectId === runScope.projectId) : bindings;
+    if (!actor) return inRunProject;
     const access = authorizationService(db);
-    const ids = [...new Set(bindings.map(binding => binding.projectId))];
+    const ids = [...new Set(inRunProject.map(binding => binding.projectId))];
     const decisions = await access.decideReads(actor, ids.map(projectId => ({ type: 'project', companyId, projectId })));
     const allowed = new Set(ids.filter((_, index) => decisions[index]?.allowed));
-    return bindings.filter(binding => allowed.has(binding.projectId));
+    return inRunProject.filter(binding => allowed.has(binding.projectId));
   }
   async function visibleSourceIds(companyId: string) {
     if (!canReadCompany(companyId)) return [];

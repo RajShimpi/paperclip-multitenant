@@ -55,7 +55,9 @@ describeEmbeddedPostgres("authorization reads per request", () => {
       await request(app).get(`/api/issues/${fixture.issue.id}`).expect(200);
       const log = meter.stopLog();
       const roleReads = log.filter((entry) => /from "instance_user_roles"/.test(entry.sql));
-      const membershipReads = log.filter((entry) => /from "company_memberships"/.test(entry.sql));
+      // Standalone membership reads only: the privacy predicate embeds a correlated
+      // `company_memberships scoped_cm` check inside a statement that already runs.
+      const membershipReads = log.filter((entry) => /from "company_memberships"(?! scoped_cm)/.test(entry.sql));
       expect(roleReads).toHaveLength(1);
       expect(membershipReads).toHaveLength(2);
 

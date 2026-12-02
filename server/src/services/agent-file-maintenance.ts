@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, asc, eq, gt, inArray } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, or } from "drizzle-orm";
 import { agentFileRoots, agents, fileStorageDb, heartbeatRuns, type Db } from "@paperclipai/db";
 import { offlineMigrationExecutionWhere } from "./offline-migration-execution.js";
 import type { StorageProvider, StorageService } from "../storage/types.js";
@@ -34,8 +34,9 @@ export async function migrateAgentFiles(db: Db, input: {
       const [agent] = await tx.select().from(agents).where(eq(agents.id, candidate.id)).for("update");
       if (!agent) return "removed";
       if (agentInstructionsBundleMode(agent) === "external") return "external_instructions";
+      // Legacy local files only ever exist for the shared home.
       const [head] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots)
-        .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id)));
+        .where(and(eq(agentFileRoots.companyId, agent.companyId), eq(agentFileRoots.agentId, agent.id), eq(agentFileRoots.homeKey, "")));
       // Current shared authority needs no local rewrite, even during a run.
       if (head) return "durable";
       const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -85,9 +86,10 @@ export async function collectAgentFileObjects(db: Db, provider: Pick<StorageProv
     await fileStorageDb(db).transaction(async tx => {
       const [agent] = await tx.select({ id: agents.id }).from(agents)
         .where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId))).for("update");
-      const [head] = await tx.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
+      // Every home of the agent (shared and per project) keeps the objects it references.
+      const heads = await tx.select({ entries: agentFileRoots.entries }).from(agentFileRoots)
         .where(and(eq(agentFileRoots.companyId, input.companyId), eq(agentFileRoots.agentId, input.agentId)));
-      if ((agent && !head) || head?.entries.some(entry => entry.kind === "file" && entry.objectKey === key)) {
+      if ((agent && heads.length === 0) || heads.some(head => head.entries.some(entry => entry.kind === "file" && entry.objectKey === key))) {
         retained++; return;
       }
       const object = await storage.headObject(input.companyId, key, { signal });
@@ -109,12 +111,14 @@ export async function collectAgentFileObjects(db: Db, provider: Pick<StorageProv
  * This runs only with writers stopped, using bounded pages and streams. */
 export async function verifyAgentFileObjects(db: Db, storage: StorageService, signal: AbortSignal): Promise<number> {
   if (storage.provider !== "s3") throw new Error("shared_object_storage_required");
-  let after: string | undefined;
+  let after: { agentId: string; homeKey: string } | undefined;
   let verified = 0;
   for (;;) {
     signal.throwIfAborted();
-    const heads = await db.select().from(agentFileRoots).where(after ? gt(agentFileRoots.agentId, after) : undefined)
-      .orderBy(asc(agentFileRoots.agentId)).limit(25);
+    // An agent can have several homes: page by (agent, home).
+    const heads = await db.select().from(agentFileRoots).where(after ? or(gt(agentFileRoots.agentId, after.agentId),
+      and(eq(agentFileRoots.agentId, after.agentId), gt(agentFileRoots.homeKey, after.homeKey))) : undefined)
+      .orderBy(asc(agentFileRoots.agentId), asc(agentFileRoots.homeKey)).limit(25);
     for (const head of heads) for (const file of head.entries) {
       if (file.kind !== "file") continue;
       const hash = createHash("sha256");
@@ -131,7 +135,7 @@ export async function verifyAgentFileObjects(db: Db, storage: StorageService, si
       verified++;
     }
     if (heads.length < 25) break;
-    after = heads.at(-1)!.agentId;
+    after = { agentId: heads.at(-1)!.agentId, homeKey: heads.at(-1)!.homeKey };
   }
   return verified;
 }

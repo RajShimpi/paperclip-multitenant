@@ -4,7 +4,11 @@ import {
   Cpu,
   Download,
   FlaskConical,
+  GitBranch,
+  History,
   KeyRound,
+  LockKeyhole,
+  Wallet,
   Link2,
   MonitorCog,
   Puzzle,
@@ -13,6 +17,7 @@ import {
   Upload,
   UserRoundPen,
   Users,
+  Plug,
 } from "lucide-react";
 import type { PluginRecord } from "@paperclipai/shared";
 import { sidebarBadgesApi } from "@/api/sidebarBadges";
@@ -29,6 +34,7 @@ import { usePluginSlots } from "@/plugins/slots";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { ContextualSidebarFrame } from "./ContextualSidebarFrame";
 import { primarySidebarStyles } from "./primary-sidebar-styles";
+import { useCompanyCapabilities } from "@/hooks/useCompanyCapabilities";
 
 /**
  * Sandbox-provider-only plugins (e.g. E2B, exe.dev, Modal) have no per-plugin
@@ -44,6 +50,7 @@ function isSandboxProviderOnly(plugin: PluginRecord): boolean {
 
 export function CompanySettingsSidebar() {
   const { selectedCompanyId } = useCompany();
+  const { capabilities } = useCompanyCapabilities();
   const { hidden: hiddenSettings } = useHiddenSettings();
   const showPage = (pageKey: string) => !hiddenSettings.has(pageKey);
   const showPlugins = showPage("instance.plugins");
@@ -143,6 +150,13 @@ export function CompanySettingsSidebar() {
             />
           )}
           <SidebarNavItem to="/company/settings/connections" label="Connections" icon={Link2} end />
+          <SidebarNavItem to="/company/settings/security/account" label="Account security" icon={LockKeyhole} end />
+          <SidebarNavItem to="/company/settings/security/gitlab" label="GitLab" icon={GitBranch} end />
+          <SidebarNavItem to="/company/settings/security/spend" label="Spend limits" icon={Wallet} end />
+          <SidebarNavItem to="/company/settings/integrations" label="Integrations" icon={Plug} end />
+          {capabilities?.can.viewAudit && (
+            <SidebarNavItem to="/company/settings/security/audit" label="Audit log" icon={History} end />
+          )}
           {showPage("instance.access") && (
             <SidebarNavItem
               to={`${INSTANCE_SETTINGS_PATH_PREFIX}/access`}

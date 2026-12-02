@@ -18,6 +18,9 @@ import { agents, authUsers, companyMemberships, instanceUserRoles, projectAccess
 import { inArray } from "drizzle-orm";
 import {
   addProjectAccessMemberSchema,
+  updateProjectAccessMemberSchema,
+  isProjectScopedOrgRole,
+  type ProjectPermissionKey,
   createProjectSchema,
   projectDiscoverySchema,
   type ProjectDiscoveryPage,
@@ -36,10 +39,14 @@ import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, workspaceOperationService } from "../services/index.js";
 import { conflict, forbidden, unprocessable } from "../errors.js";
+import type { FetchLike } from "../services/gitlab/gitlab-api.js";
+import { changeGitlabAccess, clearGitlabAccessExclusion, gitlabLinksForProject, grantGitlabAccess, GitlabWritethroughError, revokeGitlabAccess } from "../services/gitlab/gitlab-membership-writethrough.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { ensureProjectAccessMember } from "../services/projects.js";
+import { resolveUserProjectRole, userHasProjectPermission } from "../services/project-roles.js";
+import { recordRequestAuditEvent } from "../services/audit-logs.js";
 import {
   buildWorkspaceRuntimeDesiredStatePatch,
   listConfiguredRuntimeServiceEntries,
@@ -60,7 +67,12 @@ import { secretService } from "../services/secrets.js";
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
 
-export function projectRoutes(db: Db) {
+function boardActorUserId(req: Request): string {
+  if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("A signed-in person is required");
+  return req.actor.userId;
+}
+
+export function projectRoutes(db: Db, options: { gitlabFetch?: FetchLike } = {}) {
   const router = Router();
   router.use(skillAccessRequestContext);
   const svc = projectService(db);
@@ -176,6 +188,38 @@ export function projectRoutes(db: Db) {
     return false;
   }
 
+  /**
+   * For people whose company role is project-scoped (manager, member, viewer):
+   * the project permission their project role must include. Everyone else
+   * (owner, admin, operator, instance admins, agents) passes as before.
+   */
+  async function assertProjectRolePermission(
+    req: Request,
+    res: Response,
+    project: { id: string; companyId: string },
+    permission: ProjectPermissionKey,
+  ) {
+    const actor = req.actor;
+    if (actor.type !== "board" || !actor.userId || actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
+    const role = actor.memberships?.find((membership) => membership.companyId === project.companyId)?.membershipRole;
+    if (role && !isProjectScopedOrgRole(role)) return true;
+    if (await userHasProjectPermission(db, { companyId: project.companyId, projectId: project.id, userId: actor.userId }, permission)) {
+      return true;
+    }
+    res.status(403).json({ error: "Your project role does not allow this", code: "project_role_denied" });
+    return false;
+  }
+
+  /** Project-scoped company roles cannot create projects; projects:create gates them. */
+  async function assertProjectCreateAllowed(req: Request, companyId: string) {
+    const actor = req.actor;
+    if (actor.type !== "board" || !actor.userId || actor.source === "local_implicit" || actor.isInstanceAdmin) return;
+    const role = actor.memberships?.find((membership) => membership.companyId === companyId)?.membershipRole;
+    if (!isProjectScopedOrgRole(role)) return;
+    const decision = await access.decide({ actor, action: "projects:create", resource: { type: "company", companyId } });
+    if (!decision.allowed) throw forbidden("Your company role cannot create projects");
+  }
+
   async function assertProjectWorkspaceWriteAllowed(req: Request, res: Response, project: { id: string; companyId: string }) {
     const assigneeAgentId = req.actor.type === "agent" ? req.actor.agentId ?? null : null;
     const decision = await access.decide({ actor: req.actor, action: "project:write_workspace",
@@ -187,7 +231,7 @@ export function projectRoutes(db: Db) {
   }
 
   async function assertCanManageProjectPrivacy(req: Request, res: Response, project: {
-    companyId: string; privacyOwnerUserId?: string | null; personalOwnerUserId?: string | null;
+    id?: string; companyId: string; privacyOwnerUserId?: string | null; personalOwnerUserId?: string | null;
   }) {
     const actor = req.actor;
     if (actor.type === "board" && actor.userId) {
@@ -200,8 +244,17 @@ export function projectRoutes(db: Db) {
         .where(and(eq(companyMemberships.companyId, project.companyId), eq(companyMemberships.principalType, "user"),
           eq(companyMemberships.principalId, actor.userId), eq(companyMemberships.status, "active"))).limit(1);
       if (["owner", "admin"].includes(membership[0]?.role ?? "")) return true;
+      // Project admins among the project-scoped roles (manager, or a member with the
+      // project_admin project role) manage their own project's members. Company-wide
+      // roles keep exactly their previous rights here.
+      if (typeof project.id === "string") {
+        const resolution = await resolveUserProjectRole(db, { companyId: project.companyId, projectId: project.id, userId: actor.userId });
+        if (resolution.projectScoped && await userHasProjectPermission(
+          db, { companyId: project.companyId, projectId: project.id, userId: actor.userId }, "project:members_manage",
+        )) return true;
+      }
     }
-    res.status(403).json({ error: "Only the project privacy owner or an administrator can change project access" });
+    res.status(403).json({ error: "Only the project privacy owner, a project admin or an administrator can change project access" });
     return false;
   }
 
@@ -237,7 +290,13 @@ export function projectRoutes(db: Db) {
     }
   }
 
-  async function enrichProjectAccessMembers(rows: Array<typeof projectAccessMembers.$inferSelect>) {
+  /** Whether the requester's company role is project-scoped (they see names and avatars, not emails). */
+  function requesterIsProjectScoped(req: Request, companyId: string) {
+    if (req.actor.type !== "board" || req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return false;
+    return isProjectScopedOrgRole(req.actor.memberships?.find((membership) => membership.companyId === companyId)?.membershipRole);
+  }
+
+  async function enrichProjectAccessMembers(rows: Array<typeof projectAccessMembers.$inferSelect>, options: { hideEmail?: boolean } = {}) {
     const agentIds = rows.filter((row) => row.subjectType === "agent").map((row) => row.subjectId);
     const userIds = rows.filter((row) => row.subjectType === "user").map((row) => row.subjectId);
     const [agentRows, userRows] = await Promise.all([
@@ -257,7 +316,7 @@ export function projectRoutes(db: Db) {
       const user = row.subjectType === "user" ? usersById.get(row.subjectId) : null;
       return {
         ...row,
-        subjectDisplayName: agent?.name ?? user?.name ?? user?.email ?? null,
+        subjectDisplayName: agent?.name ?? user?.name ?? (options.hideEmail ? null : user?.email) ?? null,
         subjectAvatarUrl: user?.image ?? null,
       };
     });
@@ -391,6 +450,7 @@ export function projectRoutes(db: Db) {
   router.post("/companies/:companyId/projects", validate(createProjectSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    await assertProjectCreateAllowed(req, companyId);
     type CreateProjectPayload = Parameters<typeof svc.create>[1] & {
       workspace?: Parameters<typeof svc.createWorkspace>[1];
       repositoryIds?: string[];
@@ -523,6 +583,7 @@ export function projectRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
+    if (!(await assertProjectRolePermission(req, res, existing, "project:update"))) return;
     const body = { ...req.body };
     if (body.visibility !== undefined) {
       if (!(await assertCanManageProjectPrivacy(req, res, existing))) return;
@@ -586,7 +647,7 @@ export function projectRoutes(db: Db) {
       .select()
       .from(projectAccessMembers)
       .where(and(eq(projectAccessMembers.companyId, project.companyId), eq(projectAccessMembers.projectId, project.id)));
-    res.json(await enrichProjectAccessMembers(rows));
+    res.json(await enrichProjectAccessMembers(rows, { hideEmail: requesterIsProjectScoped(req, project.companyId) }));
   });
 
   router.post("/projects/:id/access-members", validate(addProjectAccessMemberSchema), async (req, res) => {
@@ -613,7 +674,22 @@ export function projectRoutes(db: Db) {
       res.status(422).json({ error: "Project access member must belong to this company" });
       return;
     }
-    await ensureProjectAccessMember(db, { companyId: project.companyId, projectId: project.id, subjectType, subjectId });
+    const role = subjectType === "user" ? (req.body.role ?? "developer") : null;
+    // A GitLab-linked project: give the person GitLab access first (manager's token); if GitLab
+    // refuses, nothing changes here either.
+    let gitlabWarnings: string[] = [];
+    if (subjectType === "user" && req.body.syncGitlab !== false && (await gitlabLinksForProject(db, project.companyId, project.id)).length > 0) {
+      try {
+        ({ warnings: gitlabWarnings } = await grantGitlabAccess(db, { fetchImpl: options.gitlabFetch,
+          companyId: project.companyId, projectId: project.id, actorUserId: boardActorUserId(req), targetUserId: subjectId, role: role!,
+        }));
+      } catch (error) {
+        if (error instanceof GitlabWritethroughError) { res.status(422).json({ error: error.message, code: error.code }); return; }
+        throw error;
+      }
+    }
+    if (subjectType === "user") await clearGitlabAccessExclusion(db, { companyId: project.companyId, projectId: project.id, userId: subjectId });
+    await ensureProjectAccessMember(db, { companyId: project.companyId, projectId: project.id, subjectType, subjectId, role });
     const rows = await db.select().from(projectAccessMembers).where(and(
       eq(projectAccessMembers.projectId, project.id),
       eq(projectAccessMembers.subjectType, subjectType),
@@ -629,9 +705,72 @@ export function projectRoutes(db: Db) {
       action: "project.access_member_added",
       entityType: "project",
       entityId: project.id,
-      details: { subjectType, subjectId },
+      details: { subjectType, subjectId, role },
     });
-    res.status(201).json(member);
+    await recordRequestAuditEvent(db, req, {
+      companyId: project.companyId,
+      action: "project_member.added",
+      resourceType: "project",
+      resourceId: project.id,
+      details: { subjectType, subjectId, role },
+    });
+    res.status(201).json({ ...member, ...(gitlabWarnings.length ? { gitlabWarnings } : {}) });
+  });
+
+  router.patch("/projects/:id/access-members/:memberId", validate(updateProjectAccessMemberSchema), async (req, res) => {
+    assertBoard(req);
+    const id = req.params.id as string;
+    const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!project || !(await assertProjectReadAllowed(req, res, project))) return;
+    if (!(await assertCanManageProjectPrivacy(req, res, project))) return;
+    const member = await db.select().from(projectAccessMembers).where(and(
+      eq(projectAccessMembers.id, req.params.memberId as string),
+      eq(projectAccessMembers.companyId, project.companyId),
+      eq(projectAccessMembers.projectId, project.id),
+    )).then((rows) => rows[0] ?? null);
+    if (!member) {
+      res.status(404).json({ error: "Project access member not found" });
+      return;
+    }
+    if (member.subjectType !== "user") {
+      res.status(422).json({ error: "Only people have project roles" });
+      return;
+    }
+    const role = req.body.role as "project_admin" | "developer" | "viewer";
+    let gitlabWarnings: string[] = [];
+    if (req.body.syncGitlab !== false && (await gitlabLinksForProject(db, project.companyId, project.id)).length > 0) {
+      try {
+        ({ warnings: gitlabWarnings } = await changeGitlabAccess(db, { fetchImpl: options.gitlabFetch,
+          companyId: project.companyId, projectId: project.id, actorUserId: boardActorUserId(req), targetUserId: member.subjectId, role,
+        }));
+      } catch (error) {
+        if (error instanceof GitlabWritethroughError) { res.status(422).json({ error: error.message, code: error.code }); return; }
+        throw error;
+      }
+    }
+    // A manager's choice is no longer the sync's to undo.
+    const [updated] = await db.update(projectAccessMembers).set({ role, source: "manual" })
+      .where(eq(projectAccessMembers.id, member.id)).returning();
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: project.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      action: "project.access_member_role_changed",
+      entityType: "project",
+      entityId: project.id,
+      details: { subjectId: member.subjectId, from: member.role ?? "developer", to: role },
+    });
+    await recordRequestAuditEvent(db, req, {
+      companyId: project.companyId,
+      action: "project_member.role_changed",
+      resourceType: "project",
+      resourceId: project.id,
+      details: { subjectId: member.subjectId, from: member.role ?? "developer", to: role },
+    });
+    const [enriched] = await enrichProjectAccessMembers([updated!], { hideEmail: requesterIsProjectScoped(req, project.companyId) });
+    res.json({ ...enriched, ...(gitlabWarnings.length ? { gitlabWarnings } : {}) });
   });
 
   router.delete("/projects/:id/access-members/:memberId", async (req, res) => {
@@ -653,6 +792,20 @@ export function projectRoutes(db: Db) {
       res.status(422).json({ error: "The project privacy owner cannot be removed" });
       return;
     }
+    // GitLab-linked project: also remove the person in GitLab unless ?gitlab=false. If GitLab
+    // still grants access (a group), the sync is told not to add them back.
+    let gitlabWarnings: string[] = [];
+    if (member.subjectType === "user" && (await gitlabLinksForProject(db, project.companyId, project.id)).length > 0) {
+      try {
+        ({ warnings: gitlabWarnings } = await revokeGitlabAccess(db, { fetchImpl: options.gitlabFetch,
+          companyId: project.companyId, projectId: project.id, actorUserId: boardActorUserId(req), targetUserId: member.subjectId,
+          inGitlab: req.query.gitlab !== "false",
+        }));
+      } catch (error) {
+        if (error instanceof GitlabWritethroughError) { res.status(422).json({ error: error.message, code: error.code }); return; }
+        throw error;
+      }
+    }
     await db.delete(projectAccessMembers).where(eq(projectAccessMembers.id, member.id));
     const actor = getActorInfo(req);
     await logActivity(db, {
@@ -665,7 +818,14 @@ export function projectRoutes(db: Db) {
       entityId: project.id,
       details: { subjectType: member.subjectType, subjectId: member.subjectId },
     });
-    res.json(member);
+    await recordRequestAuditEvent(db, req, {
+      companyId: project.companyId,
+      action: "project_member.removed",
+      resourceType: "project",
+      resourceId: project.id,
+      details: { subjectType: member.subjectType, subjectId: member.subjectId },
+    });
+    res.json({ ...member, ...(gitlabWarnings.length ? { gitlabWarnings } : {}) });
   });
 
   router.get("/projects/:id/workspaces", async (req, res) => {

@@ -25,6 +25,16 @@ export function clearPendingInviteToken(expectedToken?: string) {
   }
 }
 
+/** The invite token remembered from an invite link, if any. Sent with sign-up on invite-only instances. */
+export function getRememberedInviteToken(): string | null {
+  if (!canUseStorage()) return null;
+  try {
+    return window.localStorage.getItem(PENDING_INVITE_STORAGE_KEY)?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export function getRememberedInvitePath() {
   if (!canUseStorage()) return null;
   try {

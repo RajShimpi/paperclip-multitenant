@@ -136,6 +136,7 @@ import { buildPermissionsForTrustPreset, getTrustPreset } from "../lib/trust-pol
 import { agentRouteRef } from "../lib/utils";
 import { syncAgentRouteAfterRename } from "./agent-detail/agent-route";
 import { InstructionsBundleSettings } from "./agent-detail/InstructionsBundleSettings";
+import { AgentProjectHomesPanel } from "./agent-detail/AgentProjectHomesPanel";
 import { AgentAllowedConnectors } from "./agent-detail/AgentAllowedConnectors";
 import { AgentAuditTab } from "./AgentAuditTab";
 import { AgentDirectReports } from "./agent-detail/AgentDirectReports";
@@ -2407,6 +2408,7 @@ export function PromptsTab({
         blocked={isDirty}
         onSwitched={() => setBundleDraft(null)}
       />
+      {persistedMode === "managed" && companyId ? <AgentProjectHomesPanel agentId={agent.id} companyId={companyId} /> : null}
 
       <div
         ref={containerRef}

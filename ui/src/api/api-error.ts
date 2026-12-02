@@ -29,8 +29,20 @@ export class ApiError extends Error {
   }
 }
 
+/** Server code when an owner or admin must set up two-factor authentication first. */
+export const TWO_FACTOR_REQUIRED_CODE = "two_factor_required";
+export const TWO_FACTOR_SETUP_PATH = "/auth/two-factor-setup";
+
+function redirectToTwoFactorSetup(status: number, body: unknown) {
+  if (status !== 403 || typeof window === "undefined") return;
+  if ((body as { code?: unknown } | null)?.code !== TWO_FACTOR_REQUIRED_CODE) return;
+  if (window.location.pathname === TWO_FACTOR_SETUP_PATH) return;
+  window.location.assign(TWO_FACTOR_SETUP_PATH);
+}
+
 /** Build the `ApiError` for a non-OK response whose body has been read. */
 export function apiErrorFromResponse(res: Response, body: unknown): ApiError {
+  redirectToTwoFactorSetup(res.status, body);
   return new ApiError(apiErrorMessage(res.status, body), res.status, body, {
     retryAfterMs: parseRetryAfter(res.headers?.get("Retry-After") ?? null),
   });

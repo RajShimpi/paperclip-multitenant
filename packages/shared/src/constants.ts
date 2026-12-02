@@ -437,6 +437,8 @@ export const ISSUE_ORIGIN_KINDS = [
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
   ONBOARDING_CHAT_ORIGIN_KIND,
   "chat_channel",
+  /** Created from an external service by the integration framework (originId = `<integrationId>:<remote id>`). */
+  "integration",
   RESPONSIBILITY_BAR_ORIGIN_KIND,
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
@@ -1168,15 +1170,26 @@ export const COMPANY_MEMBERSHIP_ROLES = [
   "owner",
   "admin",
   "operator",
+  "manager",
+  "project_member",
   "viewer",
   "member",
 ] as const;
 export type CompanyMembershipRole = (typeof COMPANY_MEMBERSHIP_ROLES)[number];
 
+/**
+ * Company roles for people. `owner`, `admin` and `operator` see the whole company.
+ * `manager`, `project_member` (shown as "Member") and `viewer` see only the
+ * projects they are assigned to (see access-roles.ts). The stored value `member`
+ * is the legacy alias for `operator` (Paperclip Cloud still writes it) and is
+ * normalized to `operator`.
+ */
 export const HUMAN_COMPANY_MEMBERSHIP_ROLES = [
   "owner",
   "admin",
   "operator",
+  "manager",
+  "project_member",
   "viewer",
 ] as const;
 export type HumanCompanyMembershipRole = (typeof HUMAN_COMPANY_MEMBERSHIP_ROLES)[number];
@@ -1185,6 +1198,8 @@ export const HUMAN_COMPANY_MEMBERSHIP_ROLE_LABELS: Record<HumanCompanyMembership
   owner: "Owner",
   admin: "Admin",
   operator: "Operator",
+  manager: "Manager",
+  project_member: "Member",
   viewer: "Viewer",
 };
 
@@ -1227,6 +1242,15 @@ export const PERMISSION_KEYS = [
   "tasks:manage_active_checkouts",
   "tasks:retry",
   "joins:approve",
+  // Governance keys evaluated live from the role matrix (see access-roles.ts).
+  "org:settings_manage",
+  "users:list",
+  "projects:create",
+  "projects:read_all",
+  "budgets:manage",
+  "costs:view_all",
+  "audit:view",
+  "integrations:manage",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
 

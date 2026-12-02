@@ -3203,6 +3203,12 @@ export function createHeartbeatRunPreparation(db: Db) {
     return input.source === "on_demand" || input.triggerDetail === "manual";
   }
 
+  async function personalAgentOwnerUserId(companyId: string, agentId: string) {
+    const [row] = await db.select({ owner: agents.personalOwnerUserId }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    return row?.owner ?? null;
+  }
+
   async function resolveResponsibleUserIdForRunSeed(input: {
     companyId: string;
     contextSnapshot: Record<string, unknown>;
@@ -3215,7 +3221,15 @@ export function createHeartbeatRunPreparation(db: Db) {
     source?: WakeupOptions["source"] | null;
     triggerDetail?: WakeupOptions["triggerDetail"] | null;
     existingRunResponsibleUserId?: string | null;
+    /** The run's agent: its acting person precedes the company default (docs/MULTITENANT_PLAN.md §6). */
+    agentId?: string | null;
   }) {
+    // A Member's personal agent always works as that Member, whoever woke it or owns the task.
+    const personalOwner = input.agentId ? await personalAgentOwnerUserId(input.companyId, input.agentId) : null;
+    if (personalOwner) {
+      delete input.contextSnapshot.executionIdentityCause;
+      return personalOwner;
+    }
     const contextResponsibleUserId = readNonEmptyString(
       input.contextSnapshot.responsibleUserId,
     );
@@ -3285,6 +3299,16 @@ export function createHeartbeatRunPreparation(db: Db) {
     );
     if (parentResponsibleUserId) return parentResponsibleUserId;
     if (!input.issueContext && requestedUserId) return requestedUserId;
+    // An agent dedicated to a person acts for that person before any company-wide
+    // default: otherwise a member's agent would quietly run as the company owner.
+    if (input.agentId) {
+      const [agentRow] = await db
+        .select({ actingUserId: agents.actingUserId, createdByUserId: agents.createdByUserId })
+        .from(agents)
+        .where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
+      const agentPerson = agentRow?.actingUserId || agentRow?.createdByUserId || null;
+      if (agentPerson) return agentPerson;
+    }
     input.contextSnapshot.executionIdentityCause = "company_default";
     return resolveCompanyDefaultResponsibleUserId(input.companyId);
   }
@@ -3297,8 +3321,9 @@ export function createHeartbeatRunPreparation(db: Db) {
       ReturnType<typeof getRoutineEnvForExecutionIssue>
     >;
   }) {
-    const operatorIdentity = await explicitOperatorRunIdentity(db, input.run);
-    const responsibleUserId = operatorIdentity?.actorId ?? await resolveResponsibleUserIdForRunSeed({
+    const personalOwner = await personalAgentOwnerUserId(input.run.companyId, input.run.agentId);
+    const operatorIdentity = personalOwner ? null : await explicitOperatorRunIdentity(db, input.run);
+    const responsibleUserId = personalOwner ?? operatorIdentity?.actorId ?? await resolveResponsibleUserIdForRunSeed({
       companyId: input.run.companyId,
       contextSnapshot: input.contextSnapshot,
       issueContext: input.issueContext,
@@ -3306,6 +3331,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       existingRunResponsibleUserId: input.run.responsibleUserId,
       source: input.run.invocationSource as WakeupOptions["source"],
       triggerDetail: input.run.triggerDetail as WakeupOptions["triggerDetail"],
+      agentId: input.run.agentId,
     });
     if (!responsibleUserId) {
       throw new HttpError(

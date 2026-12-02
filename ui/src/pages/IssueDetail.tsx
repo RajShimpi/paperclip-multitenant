@@ -244,6 +244,9 @@ import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { workModeMetaFor } from "../lib/work-mode-meta";
 import { IssueContinuationHandoff } from "../components/IssueContinuationHandoff";
 import { IssueAttachmentsSection } from "../components/IssueAttachmentsSection";
+import { IntegrationReplyPanel } from "@/components/integrations/IntegrationReplyPanel";
+import { TaskStopAgentButton } from "@/components/TaskStopAgentButton";
+import { isReplyableIntegrationOrigin } from "@paperclipai/shared";
 import { IssueDocumentsSection } from "../components/IssueDocumentsSection";
 import { IssuePlanDecompositionsSection } from "../components/IssuePlanDecompositionsSection";
 import { IssueOutputSection } from "../components/issue-output/IssueOutputSection";
@@ -8543,6 +8546,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               agentMap={agentMap}
             />
           ) : null}
+
+          {issue.assigneeAgentId ? <TaskStopAgentButton issueId={issue.id} agentName={agentMap?.get(issue.assigneeAgentId)?.name ?? null} /> : null}
+          {isReplyableIntegrationOrigin(issue.originKind, issue.originId) ? <IntegrationReplyPanel issueId={issue.id} /> : null}
 
           {/* Flag ON: attachments/work products/workspace live in the properties
           pane (Artifacts tab) — the center column belongs to the thread. */}

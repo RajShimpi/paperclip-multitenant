@@ -126,6 +126,25 @@ export const createAgentSchema = z.object({
 
 export type CreateAgent = z.infer<typeof createAgentSchema>;
 
+/** Agent types a Member may pick for their own personal agent. */
+export const PERSONAL_AGENT_ADAPTER_TYPES = ["claude_local", "codex_local"] as const;
+
+/**
+ * A Member's own agent (POST /companies/:companyId/personal-agents). Deliberately narrow: no
+ * commands, environment, budget or permissions; the server fills in everything else.
+ */
+export const createPersonalAgentSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  adapterType: z.enum(PERSONAL_AGENT_ADAPTER_TYPES),
+  model: z.string().trim().min(1).max(200).optional(),
+  capabilities: z.string().trim().max(2000).optional(),
+  aiConnection: aiConnectionBindingSchema.refine((binding) => binding.mode !== "router", {
+    message: "Pick a single AI connection",
+  }),
+}).strict();
+
+export type CreatePersonalAgent = z.infer<typeof createPersonalAgentSchema>;
+
 export const builtInAgentProvisionSchema = z.object({
   adapterType: agentAdapterTypeSchema.optional(),
   runner: z.enum(["auto", "paperclip", "legacy"]).optional(),

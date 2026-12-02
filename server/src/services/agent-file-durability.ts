@@ -11,12 +11,15 @@ import { HttpError } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
 import { assertInstructionPathSafe, instructionPath } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
+import { currentAgentHomeKey } from "./agent-home-scope.js";
 import { AgentFileLimitError, MAX_AGENT_DIRECTORY_BYTES, MAX_AGENT_DIRECTORY_ENTRIES, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type Owner = { companyId: string; id: string; createdAt: Date };
 type Head = typeof agentFileRoots.$inferSelect;
-const where = (owner: Pick<Owner, "companyId" | "id">) => and(eq(agentFileRoots.companyId, owner.companyId), eq(agentFileRoots.agentId, owner.id));
+// The active home (agent-home-scope.ts): "" for the shared home, or a project ID.
+const where = (owner: Pick<Owner, "companyId" | "id">) => and(eq(agentFileRoots.companyId, owner.companyId), eq(agentFileRoots.agentId, owner.id),
+  eq(agentFileRoots.homeKey, currentAgentHomeKey()));
 const marker = (root: string) => path.join(path.dirname(root), "file-sync", "durable-generation");
 const adoptionReceipt = (root: string) => path.join(path.dirname(root), "file-sync", "durable-adoption.json");
 export const durableAgentFilesEnabled = () => process.env.PAPERCLIP_DURABLE_AGENT_FILES === "true";
@@ -93,7 +96,7 @@ export async function restoreDurableAgentFiles(tx: Tx, owner: Owner, root: strin
       // A first save can roll back the head after changing local files. Replay
       // only the pre-mutation manifest whose immutable bytes were uploaded,
       // never adopt the now-dirty directory as fresh legacy input.
-      [head] = await tx.insert(agentFileRoots).values({ companyId: owner.companyId, agentId: owner.id,
+      [head] = await tx.insert(agentFileRoots).values({ companyId: owner.companyId, agentId: owner.id, homeKey: currentAgentHomeKey(),
         generation: receipt.head.generation, entries: receipt.head.entries }).returning();
       await invalidateAgentFileProjection(root);
     }
@@ -317,7 +320,7 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     await atomicPrivateWrite(adoptionReceipt(root), JSON.stringify({ version: 1, agentCreatedAt: owner.createdAt.toISOString(),
       head: { companyId: owner.companyId, agentId: owner.id, generation, entries } }));
   }
-  await tx.insert(agentFileRoots).values({ companyId: owner.companyId, agentId: owner.id, generation, entries })
-    .onConflictDoUpdate({ target: [agentFileRoots.companyId, agentFileRoots.agentId], set: { generation, entries, updatedAt: new Date() } });
+  await tx.insert(agentFileRoots).values({ companyId: owner.companyId, agentId: owner.id, homeKey: currentAgentHomeKey(), generation, entries })
+    .onConflictDoUpdate({ target: [agentFileRoots.companyId, agentFileRoots.agentId, agentFileRoots.homeKey], set: { generation, entries, updatedAt: new Date() } });
   await mark(root, generation);
 }

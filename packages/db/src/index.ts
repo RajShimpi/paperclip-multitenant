@@ -70,3 +70,14 @@ export * from "./schema/index.js";
 export { databaseWorkScopeKey, primeDatabaseWorkTransactionId, signalDatabaseWork, subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork } from "./work-signals.js";
 export { withDatabaseOperation } from "./response-capture.js";
 export { databaseStatementCount } from "./statement-count.js";
+export {
+  withTenantContext,
+  tenantRlsAvailable,
+  resetTenantRlsAvailabilityCache,
+  resolveTenantRlsMode,
+  TenantRlsUnavailableError,
+  TENANT_DB_ROLE,
+  TENANT_RLS_MODES,
+  type TenantContext,
+  type TenantRlsMode,
+} from "./tenant-context.js";

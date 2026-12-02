@@ -16,10 +16,16 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { SearchableSelect, type SearchableSelectGroup } from "@/components/SearchableSelect";
+import { NativeSelect } from "@/components/ui/select";
+import { multitenantApi, multitenantKeys } from "@/api/multitenant";
+
+type ProjectRole = "project_admin" | "developer" | "viewer";
+const PROJECT_ROLE_LABELS: Record<ProjectRole, string> = { project_admin: "Project admin", developer: "Developer", viewer: "Viewer" };
 
 export function ProjectAccessMembers({ project, canManage }: { project: Project; canManage: boolean }) {
   const [open, setOpen] = useState(false);
   const [selection, setSelection] = useState("");
+  const [newRole, setNewRole] = useState<ProjectRole>("developer");
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const membersKey = queryKeys.projects.accessMembers(project.id);
@@ -71,12 +77,22 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
     ? agentsQuery.data?.find(agent => agent.id === selection.slice("agent:".length)) : null;
   const sharingWithSharedAgent = selectedAgent
     && isSharedAgentVisibility(agentVisibilityFromPermissions(selectedAgent.permissions));
+  // GitLab-linked project: member changes also apply in GitLab unless the manager unticks it.
+  const gitlabLinks = useQuery({ queryKey: multitenantKeys.gitlabLinks(project.id), queryFn: () => multitenantApi.gitlabLinks(project.id), enabled: open });
+  const hasGitlab = (gitlabLinks.data?.links.length ?? 0) > 0;
+  const [applyInGitlab, setApplyInGitlab] = useState(true);
+  const syncGitlab = hasGitlab && applyInGitlab;
+  const warn = (result: { gitlabWarnings?: string[] } | null | undefined) => {
+    if (result?.gitlabWarnings?.length) pushToast({ title: "Done, with a GitLab note", body: result.gitlabWarnings.join("\n"), tone: "warn" });
+  };
   const addMember = useMutation({
     mutationFn: async () => {
       const [subjectType, subjectId] = selection.split(/:(.+)/) as ["user" | "agent", string];
+      if (subjectType === "user") return multitenantApi.addProjectMember(project.id, { subjectType, subjectId, role: newRole, syncGitlab });
       return projectsApi.addAccessMember(project.id, { subjectType, subjectId }, project.companyId);
     },
-    onSuccess: () => {
+    onSuccess: (result) => {
+      warn(result as { gitlabWarnings?: string[] });
       setSelection("");
       queryClient.invalidateQueries({ queryKey: membersKey });
       // Project membership changes task access, descendants and cached discovery.
@@ -85,9 +101,19 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
     },
     onError: (error) => pushToast({ title: "Couldn't add project access", body: describeError(error).body, tone: "error" }),
   });
+  const changeRole = useMutation({
+    mutationFn: ({ memberId, role }: { memberId: string; role: ProjectRole }) => multitenantApi.setProjectMemberRole(project.id, memberId, role, syncGitlab),
+    onSuccess: (result) => {
+      warn(result);
+      queryClient.invalidateQueries({ queryKey: membersKey });
+      pushToast({ title: "Project role changed", tone: "success" });
+    },
+    onError: (error) => pushToast({ title: "Couldn't change the project role", body: describeError(error).body, tone: "error" }),
+  });
   const removeMember = useMutation({
-    mutationFn: (memberId: string) => projectsApi.removeAccessMember(project.id, memberId, project.companyId),
-    onSuccess: () => {
+    mutationFn: (memberId: string) => multitenantApi.removeProjectMember(project.id, memberId, syncGitlab),
+    onSuccess: (result) => {
+      warn(result);
       queryClient.invalidateQueries({ queryKey: membersKey });
       // Project membership changes task access, descendants and cached discovery.
       queryClient.invalidateQueries({ queryKey: ["issues"] });
@@ -99,17 +125,28 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
   return (
     <>
       <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-        <Lock className="h-3.5 w-3.5" aria-hidden="true" /> {canManage ? "Manage access" : "View access"}
+        <Lock className="h-3.5 w-3.5" aria-hidden="true" /> {canManage ? "Manage members" : "View members"}
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Private project access</DialogTitle>
+            <DialogTitle>Project members</DialogTitle>
             <DialogDescription>
-              Members can discover this project and read every task in it. A task can still be shared directly.
+              {project.visibility === "private"
+                ? "Members can discover this private project and read every task in it. A task can still be shared directly."
+                : "Managers, members and viewers see this project only when they are listed here. Their project role decides what they can change."}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
+            {hasGitlab && canManage ? (
+              <label className="flex items-start gap-2 rounded-md border border-border p-2 text-xs">
+                <input type="checkbox" className="mt-0.5" checked={applyInGitlab} onChange={(event) => setApplyInGitlab(event.target.checked)} />
+                <span>
+                  <span className="font-medium">Also apply in GitLab.</span> Adding, changing or removing a person here does the same on the linked GitLab
+                  {(gitlabLinks.data?.links.length ?? 0) === 1 ? " project" : " projects"} with your GitLab account. Untick for Paperclip-only access.
+                </span>
+              </label>
+            ) : null}
             {directoryView.kind === "error" || agentsView.kind === "error" ? (
               <p className="text-sm text-destructive">Couldn&apos;t load the company access directory.</p>
             ) : null}
@@ -126,6 +163,11 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
                 loading={[directoryView.kind, agentsView.kind].some(kind => ["loading", "reconnecting"].includes(kind))}
                 className="min-w-0 flex-1"
               />
+              {selection.startsWith("user:") ? (
+                <NativeSelect aria-label="Project role" className="w-36" value={newRole} onChange={(event) => setNewRole(event.target.value as ProjectRole)}>
+                  {(Object.keys(PROJECT_ROLE_LABELS) as ProjectRole[]).map((role) => <option key={role} value={role}>{PROJECT_ROLE_LABELS[role]}</option>)}
+                </NativeSelect>
+              ) : null}
               <Button size="sm" disabled={!canManage || !selection || addMember.isPending} onClick={() => addMember.mutate()}>
                 <UserPlus className="h-3.5 w-3.5" aria-hidden="true" /> Add
               </Button>
@@ -145,8 +187,20 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
                       <div className="truncate text-sm font-medium">{member.subjectDisplayName ?? "Unknown member"}</div>
                       <div className="text-xs text-muted-foreground">
                         {isPersonalOwner ? "Owner" : member.subjectType === "agent" ? "Agent" : "Person"}
+                        {member.source === "gitlab" ? " · from GitLab" : ""}
                       </div>
                     </div>
+                    {member.subjectType === "user" && !isPersonalOwner ? (
+                      <NativeSelect
+                        aria-label={`Project role for ${member.subjectDisplayName ?? "member"}`}
+                        className="w-36"
+                        value={member.role ?? "developer"}
+                        disabled={!canManage || changeRole.isPending}
+                        onChange={(event) => changeRole.mutate({ memberId: member.id, role: event.target.value as ProjectRole })}
+                      >
+                        {(Object.keys(PROJECT_ROLE_LABELS) as ProjectRole[]).map((role) => <option key={role} value={role}>{PROJECT_ROLE_LABELS[role]}</option>)}
+                      </NativeSelect>
+                    ) : null}
                     {!isPersonalOwner ? (
                       <Button
                         variant="ghost"

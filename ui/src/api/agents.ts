@@ -138,6 +138,12 @@ export const agentsApi = {
     api.post<Agent>(agentPath(id, companyId, `/config-revisions/${revisionId}/rollback`), {}),
   create: (companyId: string, data: Record<string, unknown>) =>
     api.post<Agent>(`/companies/${companyId}/agents`, data),
+  /** Projects each agent is a member of (only ones the viewer may see). */
+  projects: (companyId: string) =>
+    api.get<{ agents: Record<string, Array<{ id: string; name: string }>> }>(`/companies/${companyId}/agent-projects`),
+  /** A Member's own agent: always acts for them, only they and company admins can use it. */
+  createPersonal: (companyId: string, data: import("@paperclipai/shared").CreatePersonalAgent) =>
+    api.post<Agent>(`/companies/${companyId}/personal-agents`, data),
   hire: (companyId: string, data: Record<string, unknown>) =>
     api.post<AgentHireResponse>(`/companies/${companyId}/agent-hires`, data),
   updateRuntimeSettings: (id: string, runtimeSettings: import("@paperclipai/shared").AgentRuntimeSettingsPatch, companyId: string) =>
@@ -159,6 +165,13 @@ export const agentsApi = {
     },
     companyId?: string,
   ) => api.patch<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle"), data),
+  /** Per-project agent homes (read-only view; Phase 9 decision 2). */
+  projectHomes: (id: string, companyId?: string) =>
+    api.get<{ homes: Array<{ projectId: string; projectName: string; updatedAt: string | null }> }>(agentPath(id, companyId, "/project-homes")),
+  projectHomeBundle: (id: string, projectId: string, companyId?: string) =>
+    api.get<AgentInstructionsBundle>(agentPath(id, companyId, `/instructions-bundle?projectHome=${encodeURIComponent(projectId)}`)),
+  projectHomeFile: (id: string, projectId: string, relativePath: string, companyId?: string) =>
+    api.get<AgentInstructionsFileDetail>(agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}&projectHome=${encodeURIComponent(projectId)}`)),
   instructionsFile: (id: string, relativePath: string, companyId?: string) =>
     api.get<AgentInstructionsFileDetail>(
       agentPath(id, companyId, `/instructions-bundle/file?path=${encodeURIComponent(relativePath)}`),

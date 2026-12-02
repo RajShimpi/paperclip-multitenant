@@ -1605,6 +1605,11 @@ export function createHeartbeatRunState(db: Db) {
     if (parseObject(resumeRun.resultJson)[RUN_CONTENT_DELETED_MARKER]) return null;
 
     const resumeContext = parseObject(resumeRun.contextSnapshot);
+    // A session carries its task's conversation. Resuming task A's session for a wake
+    // that names task B would put A's transcript (possibly another project's) into B.
+    const resumeIssueId = readNonEmptyString(resumeContext.issueId);
+    const requestedIssueId = readNonEmptyString(payload?.issueId) ?? readNonEmptyString(payload?.taskId);
+    if (requestedIssueId && resumeIssueId && requestedIssueId !== resumeIssueId) return null;
     const resumeTaskKey = deriveTaskKey(resumeContext, null) ?? taskKey;
     const resumeTaskSession = resumeTaskKey
       ? await getTaskSession(

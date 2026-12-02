@@ -1,7 +1,8 @@
 import type { AgentAdapterType, JoinRequest, PermissionKey } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
-export type HumanCompanyRole = "owner" | "admin" | "operator" | "viewer";
+export type HumanCompanyRole = "owner" | "admin" | "operator" | "manager" | "project_member" | "viewer";
+export type InviteProjectRole = "project_admin" | "developer" | "viewer";
 
 type InviteSummary = {
   id: string;
@@ -172,6 +173,10 @@ export type CompanyInviteRecord = {
   createdAt: string;
   updatedAt: string;
   inviteMessage: string | null;
+  email?: string | null;
+  sendCount?: number;
+  lastSentAt?: string | null;
+  projects?: Array<{ projectId: string; role: InviteProjectRole }>;
   state: "active" | "revoked" | "accepted" | "expired";
   invitedByUser: { id: string; email: string | null; name: string | null; image: string | null } | null;
   relatedJoinRequestId: string | null;
@@ -268,9 +273,15 @@ export const accessApi = {
       humanRole?: HumanCompanyRole | null;
       defaultsPayload?: Record<string, unknown> | null;
       agentMessage?: string | null;
+      /** Binds the invite: only an account with this email can accept it. */
+      email?: string | null;
+      projects?: Array<{ projectId: string; role: InviteProjectRole }>;
     } = {},
   ) =>
-    api.post<CompanyInviteCreated>(`/companies/${companyId}/invites`, input),
+    api.post<CompanyInviteCreated & { emailSent?: boolean }>(`/companies/${companyId}/invites`, input),
+
+  resendInvite: (inviteId: string) =>
+    api.post<{ inviteUrl: string | null; emailSent: boolean; expiresAt: string }>(`/invites/${inviteId}/resend`, {}),
 
   createOpenClawInvitePrompt: (
     companyId: string,

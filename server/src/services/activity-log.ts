@@ -150,7 +150,31 @@ export async function resolveResponsibleUserIdForActivity(db: Db, input: LogActi
   return readNonEmptyString(company?.defaultResponsibleUserId);
 }
 
+type ActivityObserver = (publication: ActivityPublication) => Promise<void> | void;
+const activityObservers = new Set<ActivityObserver>();
+
+/**
+ * Observe committed activity in this process (the integration outbox uses it to send
+ * task changes to linked services). Observers run after the live event, must not
+ * throw, and get nothing for activity published before they registered.
+ */
+export function registerActivityObserver(observer: ActivityObserver): () => void {
+  activityObservers.add(observer);
+  return () => activityObservers.delete(observer);
+}
+
+function notifyActivityObservers(publication: ActivityPublication) {
+  for (const observer of activityObservers) {
+    try {
+      void Promise.resolve(observer(publication)).catch((err) => logger.warn({ err }, "activity observer failed"));
+    } catch (err) {
+      logger.warn({ err }, "activity observer failed");
+    }
+  }
+}
+
 export function publishActivity(publication: ActivityPublication) {
+  if (activityObservers.size > 0) notifyActivityObservers(publication);
   const finish = beginRunPhase("execution.realtime");
   try {
     if (isDashboardActivity(publication.payload.entityType)) {

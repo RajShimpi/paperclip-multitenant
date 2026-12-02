@@ -1,5 +1,8 @@
 export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js";
 export { CASE_HANDOFF_STATES, handoffCaseSchema, agentCaseHandoffSchema, doneCaseHandoffSchema, caseWorkflowDocumentTextSchema, caseInitialDocumentSchema, caseInitialDocumentsSchema, type CaseInitialDocument, type CaseHandoffState, type CaseHandoffDestinationKind, type AgentCaseHandoffInput, type DoneCaseHandoffInput, type HandoffCaseInput, type HandoffCaseResult, type CaseHandoff, type CaseWorkflowTransition } from "./case-handoffs.js";
+export * from "./access-roles.js";
+export * from "./audit-log.js";
+export * from "./integrations.js";
 export * from "./slack-app-manifest.js";
 export * from "./analytics-consent.js";
 export * from "./routine-suggestions.js";
@@ -2073,6 +2076,9 @@ export {
   builtInAgentResetSchema,
   createAgentHireSchema,
   updateAgentSchema,
+  createPersonalAgentSchema,
+  PERSONAL_AGENT_ADAPTER_TYPES,
+  type CreatePersonalAgent,
   agentRuntimeSettingsPatchSchema,
   type AgentRuntimeSettingsPatch,
   agentInstructionsBundleModeSchema,
@@ -2114,11 +2120,13 @@ export {
   createProjectSchema,
   updateProjectSchema,
   addProjectAccessMemberSchema,
+  updateProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,
+  type UpdateProjectAccessMember,
   type CreateProjectWorkspace,
   type UpdateProjectWorkspace,
   projectExecutionWorkspacePolicySchema,
@@ -2587,6 +2595,7 @@ export {
   createAssetImageMetadataSchema,
   sanitizeAssetNamespace,
   createCompanyInviteSchema,
+  inviteProjectAssignmentSchema,
   createOpenClawInvitePromptSchema,
   acceptInviteSchema,
   listCompanyInvitesQuerySchema,

@@ -1,4 +1,6 @@
 import { isWaitingToStart } from "../lib/agent-queue-wait";
+import { useCompanyCapabilities } from "@/hooks/useCompanyCapabilities";
+import { ScopedMemberNav } from "./ScopedMemberNav";
 import {
   Inbox,
   ListChecks,
@@ -45,6 +47,7 @@ import { SidebarCompanyMenu } from "./SidebarCompanyMenu.production";
 
 export function Sidebar() {
   const { openNewIssue } = useDialogActions();
+  const { capabilities } = useCompanyCapabilities();
   // Every labeled section is collapsible (session-scoped, default open) —
   // one policy across static nav groups and the data-driven sections.
   const [workOpen, setWorkOpen] = useState(true);
@@ -125,6 +128,9 @@ export function Sidebar() {
         <SidebarCompanyMenu />
       </div>
 
+      {capabilities?.projectScoped ? (
+        <ScopedMemberNav NavItem={SidebarNavItem} className="flex-1 min-h-0 overflow-y-auto scrollbar-auto-hide flex flex-col gap-4 pointer-coarse:gap-3 px-3 py-2" groupClassName="flex flex-col gap-0.5" hasUnreadNotifications={capabilities.hasUnreadNotifications} />
+      ) : (
       <nav className="flex-1 min-h-0 overflow-y-auto scrollbar-auto-hide flex flex-col gap-4 pointer-coarse:gap-3 px-3 py-2">
         <div className="flex flex-col gap-0.5">
           {/* New Task button aligned with nav items */}
@@ -234,6 +240,7 @@ export function Sidebar() {
           missingBehavior="placeholder"
         />
       </nav>
+      )}
     </aside>
   );
 }

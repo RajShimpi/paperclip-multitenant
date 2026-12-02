@@ -1,6 +1,6 @@
 ---
-description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, and the instance-admin server metrics snapshot; these grant no authority, and a new exception must be added to this list.
-globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts"
+description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, the instance-admin server metrics snapshot, the system access-role definitions and permission catalog, pre-company account-security state (login throttle, 2FA secrets), and instance-level account audit rows; a new exception must be added to this list.
+globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts,packages/db/src/schema/access_roles.ts,packages/shared/src/access-roles.ts,server/src/services/access-role-matrix.ts,packages/db/src/schema/auth_security.ts,server/src/auth/login-throttle.ts,packages/db/src/schema/audit_logs.ts,server/src/services/audit-logs.ts,server/src/routes/audit-logs.ts"
 alwaysApply: false
 ---
 
@@ -37,11 +37,29 @@ company scope here.
   set, and it returns numbers and a build revision only: no SQL, names, IDs or
   hostnames. It persists nothing and changes nothing.
 
+- **System access roles and the permission catalog** (`access_roles` rows with
+  `company_id IS NULL`, `access_permissions`). They are the data form of the role
+  matrix that used to be a code constant: the same definitions for every company.
+  They grant authority only through a company membership's role, so the company
+  boundary is still enforced. Company-specific roles carry `company_id`.
+- **Pre-company account-security state**: `auth_login_throttle` (HMAC-keyed
+  failure counters for sign-in and invite attempts) and `two_factor` (TOTP
+  secrets, attached to the user like better-auth's `user`/`session` tables).
+  Both exist before any company is known. They only restrict or verify sign-in
+  and never grant access to company data.
+- **Instance-level account audit rows**: `audit_logs` rows with `company_id IS
+  NULL` (sign-in, lockout, password reset, 2FA). Only instance admins can read
+  them (`GET /api/instance/audit-logs`). Company-scoped audit rows carry
+  `company_id`, are readable only with `audit:view` in that company, and are
+  protected by tenant RLS.
+
 ## Requirements
 
 - Do not add another instance-wide entity unless you add it to this list in the
   same pull request and state why company scope does not fit.
 - An instance-wide preference must not change what an actor is allowed to do.
+  System role definitions are not preferences: they change what an actor can do
+  only through that actor's membership role in a specific company.
 
 ## Review criteria
 

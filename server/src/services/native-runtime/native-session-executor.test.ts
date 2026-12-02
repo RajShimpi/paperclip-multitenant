@@ -12617,7 +12617,7 @@ describe("native warm session supervision", () => {
       runId: "warm-real-agent-files", localRoot, executionRoot: localRoot, location: "local",
       entryFile: "AGENTS.md", state: "prepared", attempts: 0, processStoppedAt: null,
       baseRevisionId: null, candidateBase64: null, candidateHash: null, errorCode: null, errorMessage: null, nextAttemptAt: null,
-      responsibleUserId: "test-user", createdAt: new Date(), updatedAt: new Date(),
+      responsibleUserId: "test-user", homeProjectId: null, createdAt: new Date(), updatedAt: new Date(),
       baseHash: directorySnapshotSha256(snapshot), receipt: { schema: AGENT_FILES_CONTRACT, baseline: serializeDirectorySnapshot(snapshot), materializationIdentity: probeAgentDirectory(localRoot).identity },
     } as typeof agentInstructionWorkingCopies.$inferSelect;
     const copies = agentDirectoryWorkingCopyService({} as Db, async () => row,

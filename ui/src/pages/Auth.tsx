@@ -8,15 +8,18 @@ import { CloudSignIn } from "@/components/CloudSignIn";
 import { clearCloudSignInAttempt } from "@/lib/cloud-sign-in";
 import { tenantSignInReturnPath } from "@/lib/cloudLinks";
 import { queryKeys } from "../lib/queryKeys";
-import { getRememberedInvitePath } from "../lib/invite-memory";
+import { getRememberedInvitePath, getRememberedInviteToken } from "../lib/invite-memory";
 import { Button } from "@/components/ui/button";
 import { AsciiArtAnimation } from "@/components/AsciiArtAnimation";
 import { PaperclipLoading } from "@/components/AnimatedPaperclipIcon";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { PaperclipLockup } from "../components/PaperclipLockup";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
+import { accountSecurityApi } from "../api/multitenant";
 
 type AuthMode = "sign_in" | "sign_up";
+
+const INPUT_CLASS = "w-full rounded-md border border-border bg-transparent px-3 py-2 text-sm outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground/50";
 
 export function AuthPage() {
   const queryClient = useQueryClient();
@@ -27,6 +30,10 @@ export function AuthPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // Set after a correct password when the account has two-factor authentication.
+  const [twoFactorStep, setTwoFactorStep] = useState(false);
+  const [code, setCode] = useState("");
+  const [useBackupCode, setUseBackupCode] = useState(false);
   const errorId = "auth-error";
 
   const nextPath = useMemo(
@@ -57,19 +64,43 @@ export function AuthPage() {
     }
   }, [session, navigate, nextPath]);
 
-  const mutation = useMutation({
+  const completeSignIn = async () => {
+    setError(null);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.health });
+    await queryClient.resetQueries({ queryKey: queryKeys.companies.all });
+    navigate(nextPath, { replace: true });
+  };
+
+  const twoFactorMutation = useMutation({
     mutationFn: async () => {
+      if (useBackupCode) await accountSecurityApi.verifyBackupCode(code.trim());
+      else await accountSecurityApi.verifyTotp(code.replace(/\s+/g, ""));
+    },
+    onSuccess: completeSignIn,
+    onError: (err) => setError(describeError(err).body),
+  });
+
+  const mutation = useMutation({
+    mutationFn: async (): Promise<"done" | "two_factor"> => {
       if (mode === "sign_in") {
-        await authApi.signInEmail({ email: email.trim(), password });
-        return;
+        const result = await authApi.signInEmail({ email: email.trim(), password });
+        return result.twoFactorRedirect ? "two_factor" : "done";
       }
       await authApi.signUpEmail({
         name: name.trim(),
         email: email.trim(),
         password,
+        inviteToken: getRememberedInviteToken(),
       });
+      return "done";
     },
-    onSuccess: async () => {
+    onSuccess: async (outcome) => {
+      if (outcome === "two_factor") {
+        setError(null);
+        setTwoFactorStep(true);
+        return;
+      }
       setError(null);
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
       await queryClient.invalidateQueries({ queryKey: queryKeys.health });
@@ -88,7 +119,7 @@ export function AuthPage() {
   const canSubmit =
     email.trim().length > 0 &&
     password.trim().length > 0 &&
-    (mode === "sign_in" || (name.trim().length > 0 && password.trim().length >= 8));
+    (mode === "sign_in" || (name.trim().length > 0 && password.trim().length >= 12));
 
   if (healthQuery.isLoading || isSessionLoading || session) {
     return (
@@ -136,8 +167,57 @@ export function AuthPage() {
           <p className="mt-1 text-sm text-muted-foreground">
             {mode === "sign_in"
               ? "Use your email and password to access this instance."
-              : "Create an account for this instance. Email confirmation is not required in v1."}
+              : "Create an account for this instance. Use the email address your invitation was sent to."}
           </p>
+
+          {twoFactorStep ? (
+            <form
+              className="mt-6 space-y-4"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (twoFactorMutation.isPending || code.trim().length === 0) return;
+                twoFactorMutation.mutate();
+              }}
+            >
+              <div>
+                <label htmlFor="two-factor-code" className="text-xs text-muted-foreground mb-1 block">
+                  {useBackupCode ? "Backup code" : "Code from your authenticator app"}
+                </label>
+                <input
+                  id="two-factor-code"
+                  name="code"
+                  className={INPUT_CLASS}
+                  value={code}
+                  onChange={(event) => setCode(event.target.value)}
+                  inputMode={useBackupCode ? "text" : "numeric"}
+                  autoComplete="one-time-code"
+                  aria-invalid={error ? true : undefined}
+                  aria-describedby={error ? errorId : undefined}
+                  autoFocus
+                />
+              </div>
+              {error && (
+                <p id={errorId} role="alert" className="text-xs text-destructive">
+                  {error}
+                </p>
+              )}
+              <Button type="submit" disabled={twoFactorMutation.isPending} className="w-full">
+                {twoFactorMutation.isPending ? "Verifying…" : "Verify and sign in"}
+              </Button>
+              <button
+                type="button"
+                className="text-sm font-medium text-foreground underline underline-offset-2"
+                onClick={() => {
+                  setError(null);
+                  setCode("");
+                  setUseBackupCode(!useBackupCode);
+                }}
+              >
+                {useBackupCode ? "Use your authenticator app instead" : "Use a backup code instead"}
+              </button>
+            </form>
+          ) : (
+            <>
 
           <form
             className="mt-6 space-y-4"
@@ -223,6 +303,14 @@ export function AuthPage() {
             </Button>
           </form>
 
+          {mode === "sign_in" && (
+            <div className="mt-3 text-sm">
+              <a href="/auth/forgot-password" className="text-muted-foreground underline underline-offset-2">
+                Forgot your password?
+              </a>
+            </div>
+          )}
+
           <div className="mt-5 text-sm text-muted-foreground">
             {mode === "sign_in" ? "Need an account?" : "Already have an account?"}{" "}
             <button
@@ -236,6 +324,8 @@ export function AuthPage() {
               {mode === "sign_in" ? "Create one" : "Sign in"}
             </button>
           </div>
+            </>
+          )}
         </div>
       </div>
 

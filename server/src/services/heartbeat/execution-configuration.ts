@@ -3,7 +3,7 @@ import { agentHarnessType } from "@paperclipai/shared";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { agentObservabilityService, unavailableAgentObservability, type ResolvedAgentObservability } from "../agent-observability.js";
 import { agentObservabilityLaunch } from "../agent-observability-launch.js";
-import { withSkillActor } from "../skill-access.js";
+import { withRunProjectSkillScope, withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
@@ -178,13 +178,13 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const skillActor: AuthorizationActor = { type: "agent", agentId: agent.id, companyId: agent.companyId,
     runId: run.id, source: "agent_jwt", onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId };
   const [mentionedSkills, githubIdentity] = await Promise.allSettled([
-    preconfiguredHome || pinnedSkillTest ? Promise.resolve([]) : time("configuration_mentions", () => resolveRunScopedMentionedSkillKeys({
+    preconfiguredHome || pinnedSkillTest ? Promise.resolve([]) : time("configuration_mentions", () => withRunProjectSkillScope(taskProjectContext?.id ?? null, () => resolveRunScopedMentionedSkillKeys({
       db,
       companyId: agent.companyId,
       issueId,
       commentIds: extractWakeCommentIds(context),
       actor: skillActor,
-    })),
+    }))),
     time("configuration_github_identity", () => resolveManagedGitHubIdentitySelection(db, agent.companyId, {
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
     })),
@@ -349,7 +349,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
       // Studio always executes its saved revision, independently of assignment
       // pins and the Beta skills preference. Recovery keeps the admitted map.
       if (!hasStoredVersions && pinnedSkillTest) versionSelections.set(pinnedSkillTest.key, pinnedSkillTest.versionId);
-      return await withSkillActor(skillActor, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
+      return await withSkillActor(skillActor, () => withRunProjectSkillScope(taskProjectContext?.id ?? null, () => companySkills.withRuntimeSkillEntries(agent.companyId, {
         versionSelections, ...(reuseAdmittedSkills ? { admittedVersionsOnly: true } : { snapshotLatest: true }),
         ...(hasStoredVersions
           ? { onlyKeys: new Set(Object.keys(storedVersions)) }
@@ -395,7 +395,7 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
           }
         }
         return entries;
-      }));
+      })));
     } catch (error) {
       if (agent.adapterType === "paperclip_runner") {
         await recordFailedSkillPreparation({

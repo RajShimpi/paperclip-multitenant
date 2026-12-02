@@ -128,6 +128,8 @@ describe("human invite roles", () => {
 
   it("defaults legacy or missing roles to operator", () => {
     expect(normalizeHumanRole("member")).toBe("operator");
+    expect(normalizeHumanRole("superuser")).toBe("operator");
+    expect(normalizeHumanRole("project_member")).toBe("project_member");
     expect(resolveHumanInviteRole(null)).toBe("operator");
   });
 

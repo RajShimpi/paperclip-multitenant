@@ -5,7 +5,11 @@ import {
   Cpu,
   Download,
   FlaskConical,
+  GitBranch,
+  History,
   KeyRound,
+  LockKeyhole,
+  Wallet,
   Link2,
   MailPlus,
   MonitorCog,
@@ -15,7 +19,9 @@ import {
   Upload,
   UserRoundPen,
   Users,
+  Plug,
 } from "lucide-react";
+import { useCompanyCapabilities } from "@/hooks/useCompanyCapabilities";
 import type { PluginRecord } from "@paperclipai/shared";
 import { sidebarBadgesApi } from "@/api/sidebarBadges";
 import { pluginsApi } from "@/api/plugins";
@@ -45,6 +51,7 @@ function isSandboxProviderOnly(plugin: PluginRecord): boolean {
 
 export function CompanySettingsSidebar() {
   const { selectedCompany, selectedCompanyId } = useCompany();
+  const { capabilities } = useCompanyCapabilities();
   const { isMobile, setSidebarOpen } = useSidebar();
   const { hidden: hiddenSettings } = useHiddenSettings();
   const showPage = (pageKey: string) => !hiddenSettings.has(pageKey);
@@ -144,6 +151,13 @@ export function CompanySettingsSidebar() {
             />
           )}
           <SidebarNavItem to="/company/settings/connections" label="Connections" icon={Link2} end />
+          <SidebarNavItem to="/company/settings/security/account" label="Account security" icon={LockKeyhole} end />
+          <SidebarNavItem to="/company/settings/security/gitlab" label="GitLab" icon={GitBranch} end />
+          <SidebarNavItem to="/company/settings/security/spend" label="Spend limits" icon={Wallet} end />
+          <SidebarNavItem to="/company/settings/integrations" label="Integrations" icon={Plug} end />
+          {capabilities?.can.viewAudit && (
+            <SidebarNavItem to="/company/settings/security/audit" label="Audit log" icon={History} end />
+          )}
           {showPage("instance.access") && (
             <SidebarNavItem
               to={`${INSTANCE_SETTINGS_PATH_PREFIX}/access`}

@@ -50,6 +50,18 @@ export const agents = pgTable(
     lastHeartbeatAt: timestamp("last_heartbeat_at", { withTimezone: true }),
     metadata: jsonb("metadata").$type<Record<string, unknown>>(),
     createdByUserId: text("created_by_user_id"),
+    /**
+     * The person whose credentials this agent uses by default (docs/MULTITENANT_PLAN.md §6).
+     * A run uses the task's responsible person first, then this person. It never falls
+     * back to anyone else. NULL means the agent has no default identity.
+     */
+    actingUserId: text("acting_user_id"),
+    /**
+     * Set when a Member created this agent for themselves (decision of 2026-12-02). Only this
+     * person and company owners/admins may see, run, configure or assign work to it; it always
+     * acts as this person. NULL for ordinary company agents.
+     */
+    personalOwnerUserId: text("personal_owner_user_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

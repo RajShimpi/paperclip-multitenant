@@ -16,6 +16,48 @@ import { resolveRepositoryObjectCache, readRepositoryObjectCache, publishReposit
 const execFile = promisify(execFileCallback);
 const MANAGED_WORKSPACE_GIT_CLONE_TIMEOUT_MS = 10 * 60 * 1000;
 
+/**
+ * First clones skip files larger than this in the repository's history (a Git partial clone,
+ * `--filter=blob:limit=`). Commits, trees and every smaller file are downloaded, so history,
+ * `git log` and `git blame` still work; a skipped large file is fetched from the remote only if
+ * a checkout needs it. Old committed archives or dumps are what usually make a clone slow.
+ * Set PAPERCLIP_GIT_CLONE_MAX_BLOB_SIZE to a Git size ("1m", "500k") or "off" to clone fully.
+ */
+export function managedCloneBlobLimit(env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = (env.PAPERCLIP_GIT_CLONE_MAX_BLOB_SIZE ?? "1m").trim().toLowerCase();
+  if (raw === "" || raw === "off" || raw === "0" || raw === "false") return null;
+  return /^[1-9][0-9]{0,9}[kmg]?$/.test(raw) ? raw : "1m";
+}
+
+async function isPartialClone(directory: string): Promise<boolean> {
+  return execFile("git", ["-C", directory, "config", "--get", "remote.origin.promisor"], { timeout: 10_000 })
+    .then(({ stdout }) => stdout.trim() === "true", () => false);
+}
+
+/**
+ * A server without partial-clone support (or a plain-file HTTP remote) sends everything, yet Git
+ * still marks the clone as partial. Such a clone is complete: drop the marks so it behaves exactly
+ * like an ordinary clone (Git otherwise keeps every object of a marked pack on repack, even
+ * unreachable ones, and the shared object cache would never receive it).
+ */
+async function keepPartialOnlyWhenTrimmed(cwd: string, serverIgnoredFilter: boolean) {
+  const packDirectory = path.join(cwd, ".git", "objects", "pack");
+  const markers = (await fs.readdir(packDirectory).catch(() => [] as string[])).filter((name) => name.endsWith(".promisor"));
+  if (!serverIgnoredFilter && markers.length > 0) return;
+  for (const marker of markers) await fs.rm(path.join(packDirectory, marker), { force: true });
+  for (const key of ["remote.origin.promisor", "remote.origin.partialclonefilter"]) {
+    await execFile("git", ["-C", cwd, "config", "--unset", key], { timeout: 10_000 }).catch(() => undefined);
+  }
+  // Git raised the format version for the partial clone; with no extensions left, restore it.
+  const extensions = await execFile("git", ["-C", cwd, "config", "--get-regexp", "^extensions\\."], { timeout: 10_000 })
+    .then(({ stdout }) => stdout.trim(), () => "");
+  // Best effort: a failure here must never be reported as the clone failing.
+  if (!extensions) await execFile("git", ["-C", cwd, "config", "core.repositoryformatversion", "0"], { timeout: 10_000 }).catch(() => undefined);
+}
+
+/** Lets a fetch from a trimmed local copy ask for objects without knowing skipped files' sizes. */
+const LOCAL_PARTIAL_UPLOAD_PACK = "git -c uploadpack.allowFilter=true -c uploadpack.allowAnySHA1InWant=true upload-pack";
+
 type ManagedRepositoryPreparationFailure = { code: string | number | null; timedOut: boolean };
 const preparationFailures = new WeakMap<Error, ManagedRepositoryPreparationFailure>();
 
@@ -47,11 +89,61 @@ async function copyManagedGitObjects(cwd: string, repoUrl: string, source: { cwd
   const present = (directory: string, commit: string) => git(directory, ["cat-file", "-e", `${commit}^{commit}`]).then(() => true, () => false);
   if (source.commits.some(commit => !/^[a-f0-9]{40}$/.test(commit))) throw new Error("Invalid managed Git object source");
   await git(cwd, ["init", "--quiet"]);
+  if (await isPartialClone(source.cwd)) {
+    await copyFromPartialLocalSource(git, present, cwd, repoUrl, source);
+    return;
+  }
   await git(cwd, ["remote", "add", "origin", repoUrl]);
   for (const commit of new Set(source.commits)) {
     if (await present(cwd, commit) || !await present(source.cwd, commit)) continue;
     await git(cwd, ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--", source.cwd, commit]);
   }
+}
+
+/**
+ * The local copy is itself a partial clone, so it cannot serve full history. Copy commits and
+ * trees only, then the files those commits contain, all from the local copy (no network or
+ * credentials needed). The new copy ends up a partial clone of the real remote, like its source.
+ */
+async function copyFromPartialLocalSource(
+  git: (directory: string, args: string[]) => Promise<{ stdout: string }>,
+  present: (directory: string, commit: string) => Promise<boolean>,
+  cwd: string, repoUrl: string, source: { cwd: string; commits: readonly string[] },
+) {
+  const sourceFilter = await git(source.cwd, ["config", "--get", "remote.origin.partialclonefilter"])
+    .then(({ stdout }) => stdout.trim() || "blob:none", () => "blob:none");
+  await git(cwd, ["remote", "add", "origin", source.cwd]);
+  for (const [key, value] of [["remote.origin.promisor", "true"], ["remote.origin.partialclonefilter", "blob:none"],
+    ["remote.origin.uploadpack", LOCAL_PARTIAL_UPLOAD_PACK], ["extensions.partialClone", "origin"]] as const) {
+    await git(cwd, ["config", key, value]);
+  }
+  const commits = [];
+  for (const commit of new Set(source.commits)) if (await present(source.cwd, commit)) commits.push(commit);
+  if (commits.length) {
+    await git(cwd, ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance",
+      "--filter=blob:none", "--", "origin", ...commits]);
+    const blobs = new Set<string>();
+    for (const commit of commits) {
+      const { stdout } = await git(cwd, ["ls-tree", "-r", "--format=%(objecttype) %(objectname)", commit]);
+      for (const line of stdout.split("\n")) if (line.startsWith("blob ")) blobs.add(line.slice(5));
+    }
+    if (blobs.size) await fetchObjectsFromStdin(cwd, [...blobs]);
+  }
+  await git(cwd, ["config", "--unset", "remote.origin.uploadpack"]);
+  await git(cwd, ["config", "remote.origin.partialclonefilter", sourceFilter]);
+  await git(cwd, ["remote", "set-url", "origin", repoUrl]);
+}
+
+/** Fetch the given objects from origin in one request (the list can be long, so it goes on stdin). */
+function fetchObjectsFromStdin(cwd: string, objectIds: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = execFileCallback("git", ["-C", cwd, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+      "--filter=blob:none", "--stdin", "origin"], {
+      env: { ...sanitizeRuntimeServiceBaseEnv(process.env), GIT_TERMINAL_PROMPT: "0" },
+      timeout: MANAGED_WORKSPACE_GIT_CLONE_TIMEOUT_MS,
+    }, (error) => (error ? reject(error) : resolve()));
+    child.stdin?.end(`${objectIds.join("\n")}\n`);
+  });
 }
 
 /** The requested branch, tag, or commit is absent from a complete fresh clone. */
@@ -144,15 +236,18 @@ export async function materializeManagedProjectWorkspace(
     recordRepositoryObjectCacheDetail({ outcome: cached ? "hit" : "miss" });
     return cached;
   }) : null;
+  const blobLimit = managedCloneBlobLimit();
   try {
     await input.beforeCopy?.(cloneTmpDir);
     try {
       const clone = (referencePath: string | null) => measureRunPhase("workspace.checkout.git_clone", async () => {
         recordRepositoryObjectCacheDetail({ referenceSupplied: referencePath !== null });
         if (input.gitObjectSource) return copyManagedGitObjects(cloneTmpDir, input.repoUrl!, input.gitObjectSource);
-        await execFile(
+        const cloned = await execFile(
           "git",
-          [...(auth?.configArgs ?? []), ...(referencePath ? ["-c", "repack.updateServerInfo=false"] : []), "clone", "--no-hardlinks", ...(referencePath ? ["--reference-if-able", referencePath, "--dissociate"] : []), "--", cloneSource, cloneTmpDir],
+          [...(auth?.configArgs ?? []), ...(referencePath ? ["-c", "repack.updateServerInfo=false"] : []), "clone", "--no-hardlinks", ...(referencePath ? ["--reference-if-able", referencePath, "--dissociate"] : []),
+            // A trimmed first clone only from the real remote: a local cache or source copies fully.
+            ...(!referencePath && !input.localSource && blobLimit ? [`--filter=blob:limit=${blobLimit}`] : []), "--", cloneSource, cloneTmpDir],
           {
             env: {
               ...sanitizeRuntimeServiceBaseEnv(process.env),
@@ -162,6 +257,9 @@ export async function materializeManagedProjectWorkspace(
             timeout: MANAGED_WORKSPACE_GIT_CLONE_TIMEOUT_MS,
           },
         );
+        if (!referencePath && !input.localSource && blobLimit) {
+          await keepPartialOnlyWhenTrimmed(cloneTmpDir, String(cloned.stderr ?? "").includes("filtering not recognized by server"));
+        }
       });
       try { await clone(reference); }
       catch (error) {
@@ -178,7 +276,8 @@ export async function materializeManagedProjectWorkspace(
       );
       throw error;
     }
-    if (objectCache && !reference) await measureRunPhase("workspace.checkout.cache_publish", () => publishRepositoryObjectCache(objectCache!, cloneTmpDir));
+    // The shared object cache only ever holds complete repositories; a trimmed clone is not published.
+    if (objectCache && !reference && !await isPartialClone(cloneTmpDir)) await measureRunPhase("workspace.checkout.cache_publish", () => publishRepositoryObjectCache(objectCache!, cloneTmpDir));
     if (input.localSource) {
       const snapshot = await readGitWorkspaceSnapshot(input.localSource, false);
       if (!snapshot) throw new Error("Configured repository folder is not a Git checkout");
@@ -271,5 +370,80 @@ export async function ensureManagedRepositoriesIgnored(cwd: string, options: { p
   if (!exclude.split(/\r?\n/).includes(`/${PROJECT_REPOSITORIES_DIR}/`)) {
     await fs.mkdir(path.dirname(excludePath), { recursive: true });
     await fs.appendFile(excludePath, `\n/${PROJECT_REPOSITORIES_DIR}/\n`);
+  }
+}
+
+const refreshesInFlight = new Map<string, Promise<ManagedCheckoutRefresh>>();
+
+export type ManagedCheckoutRefresh =
+  | { status: "updated"; branch: string; commits: number }
+  | { status: "up_to_date"; branch: string }
+  | { status: "kept_local_work"; branch: string; behind: number; reason: "uncommitted_changes" | "unpushed_commits" | "fast_forward_refused" }
+  | { status: "skipped"; reason: "detached_head" | "no_upstream" }
+  | { status: "fetch_failed"; message: string };
+
+/**
+ * Before each run, bring a Paperclip-managed project checkout up to date with its remote
+ * (decision of 2026-12-02: agents must see code pushed after the first clone). It fetches with
+ * the run's own Git credentials, then fast-forwards the current branch only when that cannot
+ * lose anything: no uncommitted changes to tracked files and no commits that are not on the
+ * remote. Otherwise the checkout is left exactly as it is and the caller tells the agent.
+ */
+export function refreshManagedCheckoutFromRemote(cwd: string, input: {
+  repoUrl: string; resolveGitAuth?: GitRemoteAuthProvider | null; timeoutMs?: number;
+}): Promise<ManagedCheckoutRefresh> {
+  const running = refreshesInFlight.get(cwd);
+  if (running) return running;
+  const attempt = refreshManagedCheckout(cwd, input).finally(() => refreshesInFlight.delete(cwd));
+  refreshesInFlight.set(cwd, attempt);
+  return attempt;
+}
+
+async function refreshManagedCheckout(cwd: string, input: {
+  repoUrl: string; resolveGitAuth?: GitRemoteAuthProvider | null; timeoutMs?: number;
+}): Promise<ManagedCheckoutRefresh> {
+  const timeout = input.timeoutMs ?? 120_000;
+  const baseEnv = { ...sanitizeRuntimeServiceBaseEnv(process.env), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C", LANGUAGE: "C" };
+  const git = (args: string[], env: Record<string, string> = {}, configArgs: string[] = []) =>
+    execFile("git", [...configArgs, "-C", cwd, ...args], { timeout, env: { ...baseEnv, ...env } }).then(({ stdout }) => stdout.trim());
+  const auth = input.resolveGitAuth ? await input.resolveGitAuth(input.repoUrl).catch(() => null) : null;
+  try {
+    await git(["fetch", "--prune", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance", "origin"], auth?.env ?? {}, auth?.configArgs ?? []);
+  } catch (error) {
+    return { status: "fetch_failed", message: scrubGitCredentialText(error instanceof Error ? error.message : String(error)).slice(0, 500) };
+  }
+  const branch = await git(["symbolic-ref", "-q", "--short", "HEAD"]).catch(() => "");
+  if (!branch) return { status: "skipped", reason: "detached_head" };
+  const upstream = await git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).catch(() => "");
+  if (!upstream) return { status: "skipped", reason: "no_upstream" };
+  const [ahead, behind] = (await git(["rev-list", "--left-right", "--count", "HEAD...@{u}"])).split(/\s+/).map(Number);
+  if (!behind) return { status: "up_to_date", branch };
+  if (ahead) return { status: "kept_local_work", branch, behind, reason: "unpushed_commits" };
+  if (await git(["status", "--porcelain", "--untracked-files=no"])) return { status: "kept_local_work", branch, behind, reason: "uncommitted_changes" };
+  try {
+    // --ff-only never creates a merge; Git refuses if an untracked file would be overwritten.
+    await git(["merge", "--ff-only", "--quiet", "@{u}"], auth?.env ?? {}, auth?.configArgs ?? []);
+  } catch {
+    return { status: "kept_local_work", branch, behind, reason: "fast_forward_refused" };
+  }
+  return { status: "updated", branch, commits: behind };
+}
+
+/** What the agent is told about the refresh, or null when there is nothing to say. */
+export function describeManagedCheckoutRefresh(refresh: ManagedCheckoutRefresh): string | null {
+  switch (refresh.status) {
+    case "updated":
+    case "up_to_date":
+      return null;
+    case "kept_local_work": {
+      const why = refresh.reason === "unpushed_commits" ? "it has commits that are not pushed yet"
+        : refresh.reason === "uncommitted_changes" ? "it has uncommitted changes"
+        : "updating would overwrite untracked files";
+      return `The project checkout on branch ${refresh.branch} is ${refresh.behind} commit(s) behind the remote, but Paperclip did not update it because ${why}. Run \`git pull\` yourself if you need the latest code.`;
+    }
+    case "skipped":
+      return null;
+    case "fetch_failed":
+      return `Could not get the latest code from the remote before this run, so the project checkout may be out of date: ${refresh.message}`;
   }
 }

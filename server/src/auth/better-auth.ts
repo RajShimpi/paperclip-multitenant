@@ -3,15 +3,24 @@ import type { IncomingHttpHeaders } from "node:http";
 import { betterAuth, type Auth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { toNodeHandler } from "better-auth/node";
+import { twoFactor } from "better-auth/plugins/two-factor";
 import type { Db } from "@paperclipai/db";
 import {
   authAccounts,
   authSessions,
+  authTwoFactors,
   authUsers,
   authVerifications,
 } from "@paperclipai/db";
 import type { Config } from "../config.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
+import { logger } from "../middleware/logger.js";
+import { recordAuditEvent } from "../services/audit-logs.js";
+import { getEmailTransport } from "../services/email/transport.js";
+import { resetPasswordMessage, verifyEmailMessage } from "../services/email/templates.js";
+import { firstSignupAdminClaimAllowed, resolveAuthSecurityConfig, resolveSessionLifetime } from "./auth-security-config.js";
+import { buildAuthSecurityHooks, CLIENT_IP_HEADER } from "./auth-security-hooks.js";
+import { hashPasswordArgon2id, verifyPasswordHash } from "./password-hash.js";
 import {
   workspaceLoginHandoffPlugin,
   type WorkspaceHandoffExpectedIdentity,
@@ -27,6 +36,8 @@ export type BetterAuthSessionUser = {
   id: string;
   email?: string | null;
   name?: string | null;
+  emailVerified?: boolean | null;
+  twoFactorEnabled?: boolean | null;
 };
 
 export type BetterAuthSessionResult = {
@@ -262,6 +273,22 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     publicUrl,
   });
 
+  const security = resolveAuthSecurityConfig(config);
+  const securityHooks = buildAuthSecurityHooks({
+    db,
+    secret,
+    security,
+    firstAdminClaimAllowed: firstSignupAdminClaimAllowed({
+      deploymentMode: config.deploymentMode,
+      deploymentExposure: config.deploymentExposure,
+      allowFirstSignupAdmin: security.allowFirstSignupAdmin,
+    }),
+  });
+  const emailTransport = getEmailTransport();
+  if (security.requireEmailVerification && !emailTransport.configured) {
+    logger.warn("PAPERCLIP_AUTH_REQUIRE_EMAIL_VERIFICATION is on but no email transport is configured; new accounts cannot verify their email");
+  }
+
   const authConfig = {
     baseURL: baseUrl,
     secret,
@@ -273,8 +300,37 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
         session: authSessions,
         account: authAccounts,
         verification: authVerifications,
+        twoFactor: authTwoFactors,
       },
     }),
+    hooks: {
+      before: securityHooks.before,
+      after: securityHooks.after,
+    },
+    // Idle timeout via rolling expiry; the absolute cap is enforced where sessions
+    // are resolved (resolveBetterAuthSessionFromHeaders).
+    session: {
+      expiresIn: resolveSessionLifetime().sessionIdleSeconds,
+      updateAge: resolveSessionLifetime().sessionUpdateAgeSeconds,
+    },
+    emailVerification: {
+      sendOnSignUp: emailTransport.configured,
+      sendOnSignIn: security.requireEmailVerification && emailTransport.configured,
+      autoSignInAfterVerification: true,
+      expiresIn: 60 * 60,
+      sendVerificationEmail: async ({ user, url }: { user: { email: string }; url: string }) => {
+        await emailTransport.send(verifyEmailMessage(user.email, url));
+      },
+      afterEmailVerification: async (user: { id: string }) => {
+        await recordAuditEvent(db, {
+          actorType: "user",
+          actorUserId: user.id,
+          action: "auth.email_verified",
+          resourceType: "user",
+          resourceId: user.id,
+        });
+      },
+    },
     account: {
       additionalFields: {
         issuer: { type: "string" as const, required: false, input: false, returned: false },
@@ -291,8 +347,33 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     },
     emailAndPassword: {
       enabled: true,
-      requireEmailVerification: false,
-      disableSignUp: config.authDisableSignUp,
+      requireEmailVerification: security.requireEmailVerification,
+      disableSignUp: config.authDisableSignUp || security.signupMode === "disabled",
+      minPasswordLength: 12,
+      password: {
+        hash: hashPasswordArgon2id,
+        verify: verifyPasswordHash,
+      },
+      resetPasswordTokenExpiresIn: security.resetPasswordTokenSeconds,
+      revokeSessionsOnPasswordReset: true,
+      sendResetPassword: async ({ user, url }: { user: { email: string }; url: string }) => {
+        // The response to the requester is the same whether or not delivery works,
+        // so a missing transport is logged here instead of surfaced.
+        try {
+          await emailTransport.send(resetPasswordMessage(user.email, url));
+        } catch (error) {
+          logger.warn({ err: error instanceof Error ? error.message : String(error) }, "password reset email not delivered");
+        }
+      },
+      onPasswordReset: async ({ user }: { user: { id: string } }) => {
+        await recordAuditEvent(db, {
+          actorType: "user",
+          actorUserId: user.id,
+          action: "auth.password_reset",
+          resourceType: "user",
+          resourceId: user.id,
+        });
+      },
     },
     rateLimit: buildBetterAuthRateLimitOptions({
       deploymentMode: config.deploymentMode,
@@ -303,9 +384,10 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     // Registered only for a managed workspace instance: the plugin is what makes
     // `Open workspace` password-independent, and a control-plane instance that
     // was never handed a workspace key must not expose the exchange at all.
-    ...(resolveWorkspaceHandoffIdentity(config)
-      ? {
-          plugins: [
+    plugins: [
+      twoFactor({ issuer: "Paperclip" }),
+      ...(resolveWorkspaceHandoffIdentity(config)
+        ? [
             workspaceLoginHandoffPlugin({
               db,
               // Re-resolved per exchange so a hot restart cannot keep validating
@@ -319,9 +401,9 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
                   origin: null,
                 },
             }),
-          ],
-        }
-      : {}),
+          ]
+        : []),
+    ],
   };
 
   if (!baseUrl) {
@@ -375,6 +457,10 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
 export function createBetterAuthHandler(auth: BetterAuthHandlerTarget): RequestHandler {
   const handler = toNodeHandler(auth);
   return (req, res, next) => {
+    // The client IP for lockout and audit rows. Always overwritten from req.ip
+    // (trust-proxy aware), so a client cannot supply its own value.
+    delete req.headers[CLIENT_IP_HEADER];
+    if (req.ip) req.headers[CLIENT_IP_HEADER] = req.ip;
     void Promise.resolve(handler(req, res)).catch(next);
   };
 }
@@ -392,8 +478,8 @@ export async function resolveBetterAuthSessionFromHeaders(
   if (!sessionValue || typeof sessionValue !== "object") return null;
 
   const value = sessionValue as {
-    session?: { id?: string; userId?: string } | null;
-    user?: { id?: string; email?: string | null; name?: string | null } | null;
+    session?: { id?: string; userId?: string; createdAt?: string | Date | null } | null;
+    user?: { id?: string; email?: string | null; name?: string | null; emailVerified?: boolean | null; twoFactorEnabled?: boolean | null } | null;
   };
   const session = value.session?.id && value.session.userId
     ? { id: value.session.id, userId: value.session.userId }
@@ -403,11 +489,22 @@ export async function resolveBetterAuthSessionFromHeaders(
         id: value.user.id,
         email: value.user.email ?? null,
         name: value.user.name ?? null,
+        emailVerified: value.user.emailVerified === true,
+        twoFactorEnabled: value.user.twoFactorEnabled === true,
       }
     : null;
 
   if (!session || !user) return null;
+  if (sessionPastAbsoluteMaxAge(value.session?.createdAt)) return null;
   return { session, user };
+}
+
+/** True when a session was created longer ago than PAPERCLIP_SESSION_MAX_DAYS, however active it has been. */
+export function sessionPastAbsoluteMaxAge(createdAt: string | Date | null | undefined, now: number = Date.now()): boolean {
+  if (!createdAt) return false;
+  const created = new Date(createdAt).getTime();
+  if (Number.isNaN(created)) return true;
+  return now - created > resolveSessionLifetime().sessionMaxAgeSeconds * 1000;
 }
 
 export async function resolveBetterAuthSession(

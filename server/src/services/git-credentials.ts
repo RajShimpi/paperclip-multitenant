@@ -326,6 +326,17 @@ export function createGitRemoteAuthProvider(
   };
 
   return async (remoteUrl: string) => {
+    // A company GitLab instance answers with its acting person's token only (never a
+    // fallback); see services/gitlab/gitlab-git-auth.ts.
+    if (db) {
+      const { resolveGitlabRemoteAuth } = await import("./gitlab/gitlab-git-auth.js");
+      const gitlab = await resolveGitlabRemoteAuth(db, companyId, remoteUrl, {
+        responsibleUserId: context?.responsibleUserId ?? null,
+        agentId: context?.agentId ?? null,
+        heartbeatRunId: context?.heartbeatRunId ?? null,
+      });
+      if (gitlab.matched) return gitlab.invocation;
+    }
     if (!isSupportedGitHubRemoteUrl(remoteUrl)) return null;
     if (db && context?.heartbeatRunId && context.agentId) {
       const [run] = await db.select({ contextId: heartbeatRuns.activeIdentityContextId }).from(heartbeatRuns).where(and(

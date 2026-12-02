@@ -77,7 +77,12 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const commentIds = [...new Set([...extractWakeCommentIds(context), ...(wakeCommentId ? [wakeCommentId] : [])])];
   const [summary, ancestors, pinnedSkillTestRead, wakeComments] = await Promise.allSettled([
     issueRef && !isConversation(issueContext) ? getIssueContinuationSummaryDocument(db, issueRef.id) : Promise.resolve(null),
-    issueRef ? issuesSvc.getAncestors(issueRef.id) : Promise.resolve([]),
+    // Only the part of the parent chain inside the task's own project reaches the
+    // prompt: a parent in another project must not leak into this project's run.
+    issueRef ? issuesSvc.getAncestors(issueRef.id).then((ancestors) => {
+      const crossProject = ancestors.findIndex((ancestor) => ancestor.projectId !== (issueRef.projectId ?? null));
+      return crossProject === -1 ? ancestors : ancestors.slice(0, crossProject);
+    }) : Promise.resolve([]),
     isSkillTest && issueRef ? getPinnedSkillTestContext(agent.companyId, issueRef.id) : Promise.resolve(null),
     readHeartbeatWakeComments(db, agent.companyId, readNonEmptyString(context.issueId), commentIds),
   ]);

@@ -162,3 +162,27 @@ export async function backfillPrincipalAccessCompatibility(
     humanGrantsInserted,
   };
 }
+
+/**
+ * A role change removes the grants the old role gave by default that the new role does not
+ * have (decision of 2026-12-02). Without this, someone moved from Operator to Member kept
+ * company-wide grants such as agents:create and tools:admin. Grants both roles include stay.
+ */
+export async function revokeGrantsDroppedByRoleChange(
+  db: Db,
+  input: { companyId: string; principalId: string; fromRole: string | null | undefined; toRole: string | null | undefined },
+): Promise<PermissionKey[]> {
+  const from = normalizeHumanRole(input.fromRole, "operator");
+  const to = normalizeHumanRole(input.toRole, "operator");
+  if (from === to) return [];
+  const kept = new Set(grantsForHumanRole(to).map((grant) => grant.permissionKey));
+  const dropped = grantsForHumanRole(from).map((grant) => grant.permissionKey).filter((key) => !kept.has(key));
+  if (dropped.length === 0) return [];
+  const removed = await db.delete(principalPermissionGrants).where(and(
+    eq(principalPermissionGrants.companyId, input.companyId),
+    eq(principalPermissionGrants.principalType, "user"),
+    eq(principalPermissionGrants.principalId, input.principalId),
+    inArray(principalPermissionGrants.permissionKey, dropped),
+  )).returning({ permissionKey: principalPermissionGrants.permissionKey });
+  return removed.map((row) => row.permissionKey as PermissionKey);
+}

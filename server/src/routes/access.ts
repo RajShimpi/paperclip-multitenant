@@ -1,3 +1,4 @@
+import { revokeGrantsDroppedByRoleChange } from "../services/principal-access-compatibility.js";
 import { notifyRetentionWork, writeJoinRequestChange } from "../services/retention-work-notifications.js";
 import { isPublicIpAddress, parseIpv4Address } from "../lib/ip-address.js";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
@@ -17,7 +18,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { NextFunction, Request, Response } from "express";
-import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, ne } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   assets,
@@ -28,8 +30,11 @@ import {
   companyMemberships,
   instanceUserRoles,
   invites,
+  inviteProjectAssignments,
   joinRequests,
   principalPermissionGrants,
+  projectAccessMembers,
+  projects,
 } from "@paperclipai/db";
 import {
   EXTERNAL_AGENT_TOOL_GUIDANCE,
@@ -49,6 +54,10 @@ import {
   updateMemberPermissionsSchema,
   updateUserCompanyAccessSchema,
   PERMISSION_KEYS,
+  PROJECT_ACCESS_ROLE_KEYS,
+  isProjectScopedOrgRole,
+  type AuditAction,
+  type ProjectAccessRoleKey,
   isUuidLike,
 } from "@paperclipai/shared";
 import type { DeploymentExposure, DeploymentMode, HumanCompanyMembershipRole } from "@paperclipai/shared";
@@ -58,7 +67,9 @@ import {
   notFound,
   unauthorized,
   badRequest,
-  tooManyRequests
+  tooManyRequests,
+  unprocessable,
+  HttpError,
 } from "../errors.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { runtimeCanonicalOrigin } from "../services/cloud-runtime-identity.js";
@@ -102,12 +113,31 @@ import {
   collapseDuplicatePendingHumanJoinRequests,
   findReusableHumanJoinRequest,
 } from "../lib/join-request-dedupe.js";
-import { assertAuthenticated, assertCompanyAccess } from "./authz.js";
+import { assertAuthenticated, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 import {
   claimBoardOwnership,
   inspectBoardClaimChallenge
 } from "../board-claim.js";
 import { claimFirstInstanceAdmin } from "../first-admin-claim.js";
+import { recordAuditEvent, recordRequestAuditEvent } from "../services/audit-logs.js";
+import { stopWorkForRevokedUser } from "../services/acting-user-revocation.js";
+import { notifyUser } from "../services/notifications.js";
+import {
+  applyInviteProjectAssignments,
+  assertInviteShape,
+  assertProjectAdminMayInvite,
+  inviteEmailMatches,
+  inviteTtlMs,
+  loadInviteProjectAssignments,
+  normalizeInviteEmail,
+  saveInviteProjectAssignments,
+  validateInviteProjects,
+  type InviteProjectAssignmentInput,
+} from "../services/invite-projects.js";
+import { getEmailTransport } from "../services/email/transport.js";
+import { inviteMessage as inviteEmailMessage } from "../services/email/templates.js";
+import { loginThrottle } from "../auth/login-throttle.js";
+import { firstSignupAdminClaimAllowed, resolveAuthSecurityConfig } from "../auth/auth-security-config.js";
 import { getStorageService } from "../storage/index.js";
 import { secretService } from "../services/secrets.js";
 
@@ -123,7 +153,6 @@ const INVITE_TOKEN_PREFIX = "pcp_invite_";
 // `invites.tokenHash`; the raw value is only returned once on creation.
 const INVITE_TOKEN_ENTROPY_BYTES = 32;
 const INVITE_TOKEN_MAX_RETRIES = 5;
-const COMPANY_INVITE_TTL_MS = 72 * 60 * 60 * 1000;
 const INVITE_RESOLUTION_DNS_TIMEOUT_MS = 3_000;
 
 export function createInviteToken() {
@@ -136,7 +165,7 @@ function createClaimSecret() {
 }
 
 export function companyInviteExpiresAt(nowMs: number = Date.now()) {
-  return new Date(nowMs + COMPANY_INVITE_TTL_MS);
+  return new Date(nowMs + inviteTtlMs());
 }
 
 function tokenHashesMatch(left: string, right: string) {
@@ -1272,9 +1301,11 @@ type CompanyMemberRecord = Awaited<ReturnType<typeof loadCompanyMemberRecords>>[
 
 const humanRoleRank: Record<HumanCompanyMembershipRole, number> = {
   viewer: 1,
-  operator: 2,
-  admin: 3,
-  owner: 4,
+  project_member: 2,
+  manager: 3,
+  operator: 4,
+  admin: 5,
+  owner: 6,
 };
 
 async function resolveActorHumanRole(
@@ -1406,6 +1437,75 @@ async function loadCompanyUserDirectory(db: Db, companyId: string) {
   }));
 }
 
+/**
+ * Marks an open invite accepted, atomically. Two concurrent accepts of the same
+ * token cannot both succeed: the loser updates no row and gets the same 404 as an
+ * unknown token, which also rolls back its transaction.
+ */
+async function claimInviteForAcceptance(
+  tx: Pick<Db, "update">,
+  inviteId: string,
+): Promise<void> {
+  const now = new Date();
+  const claimed = await tx
+    .update(invites)
+    .set({ acceptedAt: now, updatedAt: now })
+    .where(and(eq(invites.id, inviteId), isNull(invites.acceptedAt), isNull(invites.revokedAt), gt(invites.expiresAt, now)))
+    .returning({ id: invites.id })
+    .then((rows) => rows[0] ?? null);
+  if (!claimed) throw notFound("Invite not found");
+}
+
+/**
+ * The user whose project-scoped company role limits the directory, or null for a
+ * company-wide view: a project-scoped person signed in, or an agent acting for one.
+ */
+function projectScopedDirectoryUser(req: Request, companyId: string): string | null {
+  if (req.actor.type === "board") {
+    if (isLocalImplicit(req) || req.actor.isInstanceAdmin || !req.actor.userId) return null;
+    const role = req.actor.memberships?.find((membership) => membership.companyId === companyId)?.membershipRole;
+    return isProjectScopedOrgRole(role) ? req.actor.userId : null;
+  }
+  if (req.actor.type === "agent" && req.actor.onBehalfOfUserId) {
+    const role = req.actor.onBehalfOfMemberships?.find((membership) => membership.companyId === companyId)?.membershipRole;
+    return isProjectScopedOrgRole(role) ? req.actor.onBehalfOfUserId : null;
+  }
+  return null;
+}
+
+/** Active members who share at least one project with `userId`: name and avatar only. */
+async function loadProjectPeerDirectory(db: Db, companyId: string, userId: string) {
+  const mine = alias(projectAccessMembers, "mine");
+  const peerIds = await db
+    .selectDistinct({ principalId: projectAccessMembers.subjectId })
+    .from(projectAccessMembers)
+    .innerJoin(mine, and(
+      eq(mine.projectId, projectAccessMembers.projectId),
+      eq(mine.companyId, projectAccessMembers.companyId),
+      eq(mine.subjectType, "user"),
+      eq(mine.subjectId, userId),
+    ))
+    .innerJoin(companyMemberships, and(
+      eq(companyMemberships.companyId, projectAccessMembers.companyId),
+      eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, projectAccessMembers.subjectId),
+      eq(companyMemberships.status, "active"),
+    ))
+    .where(and(eq(projectAccessMembers.companyId, companyId), eq(projectAccessMembers.subjectType, "user")))
+    .then((rows) => rows.map((row) => row.principalId));
+  const ids = [...new Set([userId, ...peerIds])];
+  const rows = ids.length === 0 ? [] : await db
+    .select({ id: authUsers.id, name: authUsers.name, image: authUsers.image })
+    .from(authUsers)
+    .where(inArray(authUsers.id, ids));
+  return rows.map((row) => ({
+    principalId: row.id,
+    status: "active" as const,
+    membershipRole: null,
+    user: { id: row.id, name: row.name, email: null, image: row.image ?? null },
+  }));
+}
+
 function inviteStateWhereClause(
   state: "active" | "accepted" | "expired" | "revoked" | undefined,
 ) {
@@ -1458,7 +1558,7 @@ async function loadCompanyInviteRecords(
         .filter((value): value is string => Boolean(value)),
     ),
   ];
-  const [userMap, joinRows, companyName] = await Promise.all([
+  const [userMap, joinRows, companyName, projectsByInvite] = await Promise.all([
     loadUsersById(db, userIds),
     visibleRows.length
       ? db
@@ -1479,23 +1579,28 @@ async function loadCompanyInviteRecords(
       .from(companies)
       .where(eq(companies.id, companyId))
       .then((companyRows) => companyRows[0]?.name ?? null),
+    loadInviteProjectAssignments(db, visibleRows.map((invite) => invite.id)),
   ]);
   const joinRequestIdByInviteId = new Map(
     joinRows.map((row: { inviteId: string; id: string }) => [row.inviteId, row.id]),
   );
 
   return {
-    invites: visibleRows.map((invite) => ({
+    invites: visibleRows.map((row) => {
+      const { tokenHash: _tokenHash, ...invite } = row;
+      return {
       ...invite,
+      projects: projectsByInvite.get(invite.id) ?? [],
       companyName,
-      humanRole: extractInviteHumanRole(invite),
-      inviteMessage: extractInviteMessage(invite),
-      state: inviteState(invite),
+      humanRole: extractInviteHumanRole(row),
+      inviteMessage: extractInviteMessage(row),
+      state: inviteState(row),
       invitedByUser: invite.invitedByUserId
         ? userMap.get(invite.invitedByUserId) ?? null
         : null,
       relatedJoinRequestId: joinRequestIdByInviteId.get(invite.id) ?? null,
-    })),
+      };
+    }),
     nextOffset: hasMore ? options.offset + options.limit : null,
   };
 }
@@ -2084,7 +2189,7 @@ function extractInviteMessage(
 function mergeInviteDefaults(
   defaultsPayload: Record<string, unknown> | null | undefined,
   agentMessage: string | null,
-  humanRole: "owner" | "admin" | "operator" | "viewer" | null = null,
+  humanRole: HumanCompanyMembershipRole | null = null,
 ): Record<string, unknown> | null {
   const merged =
     defaultsPayload && typeof defaultsPayload === "object"
@@ -2562,6 +2667,48 @@ async function probeInviteResolutionTarget(
   }
 }
 
+/**
+ * Activity actions in this module that are also security audit events
+ * (`audit_logs`). The activity row is written exactly as before. The audit row
+ * adds the requester's IP and user agent, and audit-log readers filter on it.
+ */
+const ACCESS_ACTIVITY_AUDIT_ACTIONS: Partial<Record<string, AuditAction>> = {
+  "invite.created": "invite.created",
+  "invite.revoked": "invite.revoked",
+  "join.requested": "invite.accepted",
+  "join.approved": "member.added",
+  "join.rejected": "invite.rejected",
+  "invite.resent": "invite.resent",
+  "company_member.updated": "member.role_changed",
+  "company_member.access_updated": "member.role_changed",
+  "company_member.archived": "member.removed",
+  "company_member.permissions_updated": "member.permissions_changed",
+};
+
+async function logActivityWithAudit(db: Db, req: Request | null, input: Parameters<typeof logActivity>[1]) {
+  const activity = await logActivity(db, input);
+  const auditAction = ACCESS_ACTIVITY_AUDIT_ACTIONS[input.action];
+  if (auditAction) {
+    const auditInput = {
+      companyId: input.companyId,
+      action: auditAction,
+      resourceType: input.entityType,
+      resourceId: input.entityId,
+      details: (input.details as Record<string, unknown> | null | undefined) ?? null,
+    };
+    if (req) {
+      await recordRequestAuditEvent(db, req, auditInput);
+    } else {
+      await recordAuditEvent(db, {
+        ...auditInput,
+        actorType: input.actorType === "agent" ? "agent" : input.actorType === "user" ? "user" : "system",
+        actorUserId: input.actorType === "user" ? input.actorId : null,
+      });
+    }
+  }
+  return activity;
+}
+
 export function accessRoutes(
   db: Db,
   opts: {
@@ -2598,10 +2745,15 @@ export function accessRoutes(
   // trust nothing), so it is the socket's remote address unless the
   // operator explicitly trusts a proxy — an unforgeable key either way.
   const inviteRateLimiter = opts.inviteRateLimiter ?? createInviteRateLimiter();
-  router.use("/invites/:token", (req, res, next) => {
-    const result = inviteRateLimiter.consume(
-      req.ip || req.socket?.remoteAddress || "unknown",
-    );
+  // A second, shared layer in authenticated deployments: the same per-IP budget
+  // counted in auth_login_throttle, so replicas cannot each grant a fresh window.
+  const throttleSecret = process.env.BETTER_AUTH_SECRET ?? process.env.PAPERCLIP_AGENT_JWT_SECRET;
+  const sharedInviteThrottle = opts.deploymentMode === "authenticated" && throttleSecret
+    ? loginThrottle(db, throttleSecret)
+    : null;
+  router.use("/invites/:token", async (req, res, next) => {
+    const ip = req.ip || req.socket?.remoteAddress || "unknown";
+    const result = inviteRateLimiter.consume(ip);
     res.setHeader("X-RateLimit-Limit", String(result.limit));
     res.setHeader("X-RateLimit-Remaining", String(result.remaining));
     if (!result.allowed) {
@@ -2612,6 +2764,22 @@ export function accessRoutes(
         }),
       );
       return;
+    }
+    if (sharedInviteThrottle) {
+      try {
+        const subject = [{ kind: "invite_ip" as const, value: ip }];
+        await sharedInviteThrottle.recordFailure(subject);
+        const lockedUntil = await sharedInviteThrottle.lockedUntil(subject);
+        if (lockedUntil) {
+          const retryAfterSeconds = Math.max(1, Math.ceil((lockedUntil.getTime() - Date.now()) / 1000));
+          res.setHeader("Retry-After", String(retryAfterSeconds));
+          next(tooManyRequests("Too many invite requests", { retryAfterSeconds }));
+          return;
+        }
+      } catch (error) {
+        // The per-process limiter above still applies if the shared counter is unavailable.
+        logger.warn({ err: error instanceof Error ? error.message : String(error) }, "shared invite throttle unavailable");
+      }
     }
     next();
   });
@@ -2691,10 +2859,17 @@ export function accessRoutes(
   });
 
   router.post("/bootstrap/claim", async (req, res) => {
-    if (
-      opts.deploymentMode !== "authenticated" ||
-      opts.deploymentExposure !== "private"
-    ) {
+    // Private instances, or a public one whose operator set
+    // PAPERCLIP_ALLOW_FIRST_SIGNUP_ADMIN=true. Otherwise first admin needs the
+    // bootstrap invite, so an outsider cannot sign up first and take the instance.
+    if (!firstSignupAdminClaimAllowed({
+      deploymentMode: opts.deploymentMode,
+      deploymentExposure: opts.deploymentExposure,
+      allowFirstSignupAdmin: resolveAuthSecurityConfig({
+        authDisableSignUp: false,
+        deploymentExposure: opts.deploymentExposure,
+      }).allowFirstSignupAdmin,
+    })) {
       throw notFound("Browser first-admin claim is not available");
     }
     if (
@@ -2711,6 +2886,12 @@ export function accessRoutes(
     if (claimed.status === "already_claimed") {
       throw conflict("Someone else has already claimed this instance");
     }
+    await recordRequestAuditEvent(db, req, {
+      action: "instance_admin.granted",
+      resourceType: "user",
+      resourceId: claimed.userId,
+      details: { via: "first_admin_claim" },
+    });
 
     res.json({ claimed: true, userId: claimed.userId });
   });
@@ -2962,13 +3143,56 @@ export function accessRoutes(
     if (!allowed) throw forbidden("Permission denied");
   }
 
+  /** Non-throwing form of assertCompanyPermission. */
+  async function hasCompanyPermission(req: Request, companyId: string, permissionKey: (typeof PERMISSION_KEYS)[number]) {
+    try {
+      await assertCompanyPermission(req, companyId, permissionKey);
+      return true;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) return false;
+      throw error;
+    }
+  }
+
+  /**
+   * Emails the invite link when email delivery is configured. Returns whether it
+   * was sent; the caller still receives the link to share by other means.
+   */
+  async function sendInviteEmail(
+    invite: typeof invites.$inferSelect,
+    to: string,
+    inviteUrl: string | null,
+    companyName: string | null,
+  ): Promise<boolean> {
+    const transport = getEmailTransport();
+    if (!transport.configured || !inviteUrl) return false;
+    const inviter = invite.invitedByUserId
+      ? await db.select({ name: authUsers.name }).from(authUsers).where(eq(authUsers.id, invite.invitedByUserId))
+        .then((rows) => rows[0]?.name ?? null)
+      : null;
+    try {
+      await transport.send(inviteEmailMessage({ to, url: inviteUrl, companyName, inviterName: inviter, expiresAt: invite.expiresAt }));
+    } catch (error) {
+      logger.warn({ err: error instanceof Error ? error.message : String(error), inviteId: invite.id }, "invite email not delivered");
+      return false;
+    }
+    await db.update(invites)
+      .set({ lastSentAt: new Date(), sendCount: sql`${invites.sendCount} + 1`, updatedAt: new Date() })
+      .where(eq(invites.id, invite.id));
+    return true;
+  }
+
   async function createCompanyInviteForCompany(input: {
     req: Request;
     companyId: string;
     allowedJoinTypes: "human" | "agent" | "both";
-    humanRole?: "owner" | "admin" | "operator" | "viewer" | null;
+    humanRole?: HumanCompanyMembershipRole | null;
     defaultsPayload?: Record<string, unknown> | null;
     agentMessage?: string | null;
+    email?: string | null;
+    projects?: readonly InviteProjectAssignmentInput[];
+    /** Set when the creator is a project admin without company users:invite (checked by the caller). */
+    projectAdminInvite?: boolean;
   }) {
     const normalizedAgentMessage =
       typeof input.agentMessage === "string"
@@ -2978,7 +3202,7 @@ export function accessRoutes(
       input.allowedJoinTypes === "agent"
         ? null
         : input.humanRole ?? "operator";
-    if (effectiveHumanRole) {
+    if (effectiveHumanRole && !input.projectAdminInvite) {
       // An invitation must not delegate the membership powers its creator lacks.
       const roleGrants = grantsForHumanRole(effectiveHumanRole);
       for (const permissionKey of ["joins:approve", "users:manage_permissions"] as const) {
@@ -2997,7 +3221,8 @@ export function accessRoutes(
         effectiveHumanRole,
       ),
       expiresAt: companyInviteExpiresAt(),
-      invitedByUserId: input.req.actor.userId ?? null
+      invitedByUserId: input.req.actor.userId ?? null,
+      email: normalizeInviteEmail(input.email),
     };
 
     let token: string | null = null;
@@ -3024,6 +3249,13 @@ export function accessRoutes(
     }
     if (!token || !created) {
       throw conflict("Failed to generate a unique invite token. Please retry.");
+    }
+    try {
+      await saveInviteProjectAssignments(db, { companyId: input.companyId, inviteId: created.id, projects: input.projects ?? [] });
+    } catch (error) {
+      // Never leave an invite that would grant less (or other) access than was asked for.
+      await db.delete(invites).where(eq(invites.id, created.id));
+      throw error;
     }
 
     return { token, created, normalizedAgentMessage };
@@ -3063,6 +3295,31 @@ export function accessRoutes(
       grants,
       input.invite.invitedByUserId ?? null,
     );
+    if (input.invite.invitedByUserId && input.joinRequest.status !== "approved") {
+      await notifyUser(db, {
+        companyId: input.companyId,
+        userId: input.invite.invitedByUserId,
+        kind: "invite_accepted",
+        title: input.invite.email ? `${input.invite.email} accepted your invite` : "Your invite was accepted",
+        resourceType: "invite",
+        resourceId: input.invite.id,
+        actionUrl: "/company/settings/members",
+      });
+    }
+    const assignedProjects = await applyInviteProjectAssignments(db, {
+      companyId: input.companyId,
+      inviteId: input.invite.id,
+      userId: input.joinRequest.requestingUserId,
+    });
+    for (const assignment of assignedProjects) {
+      await recordRequestAuditEvent(db, input.req, {
+        companyId: input.companyId,
+        action: "project_member.added",
+        resourceType: "project",
+        resourceId: assignment.projectId,
+        details: { userId: input.joinRequest.requestingUserId, role: assignment.role, inviteId: input.invite.id },
+      });
+    }
 
     if (input.joinRequest.status === "approved") {
       return input.joinRequest;
@@ -3083,7 +3340,7 @@ export function accessRoutes(
       .returning()
       .then((rows) => rows[0] ?? null));
 
-    await logActivity(db, {
+    await logActivityWithAudit(db, null, {
       companyId: input.companyId,
       actorType: "user",
       actorId: approvedByUserId ?? "board",
@@ -3227,7 +3484,29 @@ export function accessRoutes(
     validate(createCompanyInviteSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
-      await assertCompanyPermission(req, companyId, "users:invite");
+      const humanRole = req.body.allowedJoinTypes === "agent" ? null : (req.body.humanRole ?? "operator");
+      const inviteEmail = normalizeInviteEmail(req.body.email);
+      assertInviteShape({
+        allowedJoinTypes: req.body.allowedJoinTypes,
+        humanRole,
+        email: inviteEmail,
+        projects: req.body.projects ?? [],
+      });
+      // Company users:invite covers any invite. Without it, a project admin may still
+      // invite members or viewers by email to the projects they administer.
+      let projectAdminInvite = false;
+      if (!(await hasCompanyPermission(req, companyId, "users:invite"))) {
+        assertCompanyAccess(req, companyId);
+        await assertProjectAdminMayInvite(db, {
+          companyId,
+          userId: req.actor.type === "board" ? req.actor.userId : null,
+          humanRole,
+          email: inviteEmail,
+          projects: req.body.projects ?? [],
+        });
+        projectAdminInvite = true;
+      }
+      const inviteProjects = await validateInviteProjects(db, companyId, req.body.projects ?? []);
       const { token, created, normalizedAgentMessage } =
         await createCompanyInviteForCompany({
           req,
@@ -3235,10 +3514,13 @@ export function accessRoutes(
           allowedJoinTypes: req.body.allowedJoinTypes,
           humanRole: req.body.humanRole ?? null,
           defaultsPayload: req.body.defaultsPayload ?? null,
-          agentMessage: req.body.agentMessage ?? null
+          agentMessage: req.body.agentMessage ?? null,
+          email: inviteEmail,
+          projects: inviteProjects,
+          projectAdminInvite,
         });
 
-      await logActivity(db, {
+      await logActivityWithAudit(db, req, {
         companyId,
         actorType: req.actor.type === "agent" ? "agent" : "user",
         actorId:
@@ -3253,7 +3535,10 @@ export function accessRoutes(
           allowedJoinTypes: created.allowedJoinTypes,
           expiresAt: created.expiresAt.toISOString(),
           humanRole: extractInviteHumanRole(created),
-          hasAgentMessage: Boolean(normalizedAgentMessage)
+          hasAgentMessage: Boolean(normalizedAgentMessage),
+          emailDomain: inviteEmail ? inviteEmail.slice(inviteEmail.lastIndexOf("@") + 1) : null,
+          projectIds: inviteProjects.map((assignment) => assignment.projectId),
+          viaProjectAdmin: projectAdminInvite,
         }
       });
 
@@ -3265,8 +3550,14 @@ export function accessRoutes(
         companyBranding,
         opts.authPublicBaseUrl
       );
+      const emailSent = inviteEmail
+        ? await sendInviteEmail(created, inviteEmail, inviteSummary.inviteUrl, companyBranding.name)
+        : false;
+      const { tokenHash: _createdTokenHash, ...createdInvite } = created;
       res.status(201).json({
-        ...created,
+        ...createdInvite,
+        projects: inviteProjects,
+        emailSent,
         token,
         invitePath: inviteSummary.invitePath,
         inviteUrl: inviteSummary.inviteUrl,
@@ -3656,6 +3947,24 @@ export function accessRoutes(
 
       const actorEmail =
         requestType === "human" ? await resolveActorEmail(db, req) : null;
+      // An invite sent to an address can be accepted only by the account with that
+      // address. A mismatch gets the same 404 as an unknown token.
+      if (
+        requestType === "human"
+        && invite.email
+        && !isLocalImplicit(req)
+        && !inviteEmailMatches(invite.email, actorEmail)
+      ) {
+        await recordRequestAuditEvent(db, req, {
+          companyId,
+          action: "invite.accepted",
+          outcome: "denied",
+          resourceType: "invite",
+          resourceId: invite.id,
+          details: { reason: "email_mismatch" },
+        });
+        throw notFound("Invite not found");
+      }
       const actorRequestingUserId =
         requestType === "human"
           ? req.actor.userId ?? "local-board"
@@ -3793,29 +4102,11 @@ export function accessRoutes(
       let created = !inviteAlreadyAccepted
         ? existingHumanJoinRequest
           ? await db.transaction(async (tx) => {
-              await tx
-                .update(invites)
-                .set({ acceptedAt: new Date(), updatedAt: new Date() })
-                .where(
-                  and(
-                    eq(invites.id, invite.id),
-                    isNull(invites.acceptedAt),
-                    isNull(invites.revokedAt)
-                  )
-                );
+              await claimInviteForAcceptance(tx, invite.id);
               return existingHumanJoinRequest;
             })
           : await db.transaction(async (tx) => {
-              await tx
-                .update(invites)
-                .set({ acceptedAt: new Date(), updatedAt: new Date() })
-                .where(
-                  and(
-                    eq(invites.id, invite.id),
-                    isNull(invites.acceptedAt),
-                    isNull(invites.revokedAt)
-                  )
-                );
+              await claimInviteForAcceptance(tx, invite.id);
 
               await notifyRetentionWork(tx, "join_request");
               const row = await tx
@@ -3978,7 +4269,7 @@ export function accessRoutes(
         }
       }
 
-      await logActivity(db, {
+      await logActivityWithAudit(db, req, {
         companyId,
         actorType: req.actor.type === "agent" ? "agent" : "user",
         actorId:
@@ -4039,6 +4330,61 @@ export function accessRoutes(
     }
   );
 
+  /**
+   * Resends an email invite with a fresh link. The old token stops working, and the
+   * expiry restarts. Only open (not accepted, not revoked) company invites qualify.
+   */
+  router.post("/invites/:inviteId/resend", async (req, res) => {
+    const id = req.params.inviteId as string;
+    const invite = await db.select().from(invites).where(eq(invites.id, id)).then((rows) => rows[0] ?? null);
+    if (!invite || invite.inviteType !== "company_join" || !invite.companyId || !hasCompanyAccess(req, invite.companyId)) {
+      throw notFound("Invite not found");
+    }
+    await assertCompanyPermission(req, invite.companyId, "users:invite");
+    if (invite.acceptedAt) throw conflict("Invite already consumed");
+    if (invite.revokedAt) throw conflict("Invite was revoked");
+    if (!invite.email) throw unprocessable("Only invites sent to an email address can be resent");
+
+    let token: string | null = null;
+    let updated: typeof invites.$inferSelect | null = null;
+    for (let attempt = 0; attempt < INVITE_TOKEN_MAX_RETRIES && !updated; attempt += 1) {
+      const candidateToken = createInviteToken();
+      try {
+        updated = await db.update(invites)
+          .set({ tokenHash: hashToken(candidateToken), expiresAt: companyInviteExpiresAt(), updatedAt: new Date() })
+          .where(and(eq(invites.id, invite.id), isNull(invites.acceptedAt), isNull(invites.revokedAt)))
+          .returning()
+          .then((rows) => rows[0] ?? null);
+        if (!updated) throw conflict("Invite is no longer open");
+        token = candidateToken;
+      } catch (error) {
+        if (!isInviteTokenHashCollisionError(error)) throw error;
+      }
+    }
+    if (!token || !updated) throw conflict("Failed to generate a unique invite token. Please retry.");
+
+    const companyBranding = await getInviteCompanyBranding(updated.companyId, token);
+    const inviteSummary = toInviteSummaryResponse(req, token, updated, companyBranding, opts.authPublicBaseUrl);
+    const emailSent = await sendInviteEmail(updated, invite.email, inviteSummary.inviteUrl, companyBranding.name);
+    await logActivityWithAudit(db, req, {
+      companyId: invite.companyId,
+      actorType: req.actor.type === "agent" ? "agent" : "user",
+      actorId: req.actor.type === "agent" ? req.actor.agentId ?? "unknown-agent" : req.actor.userId ?? "board",
+      action: "invite.resent",
+      entityType: "invite",
+      entityId: invite.id,
+      details: { emailSent, expiresAt: updated.expiresAt.toISOString() },
+    });
+    const { tokenHash: _tokenHash, ...rest } = updated;
+    res.json({
+      ...rest,
+      token,
+      emailSent,
+      invitePath: inviteSummary.invitePath,
+      inviteUrl: inviteSummary.inviteUrl,
+    });
+  });
+
   router.post("/invites/:inviteId/revoke", async (req, res) => {
     const id = req.params.inviteId as string;
     const invite = await db
@@ -4051,6 +4397,8 @@ export function accessRoutes(
       await assertInstanceAdmin(req);
     } else {
       if (!invite.companyId) throw conflict("Invite is missing company scope");
+      // Another company's invite gets the same 404 as a missing one.
+      if (!hasCompanyAccess(req, invite.companyId)) throw notFound("Invite not found");
       await assertCompanyPermission(req, invite.companyId, "users:invite");
     }
     if (invite.acceptedAt) throw conflict("Invite already consumed");
@@ -4064,7 +4412,7 @@ export function accessRoutes(
       .then((rows) => rows[0]);
 
     if (invite.companyId) {
-      await logActivity(db, {
+      await logActivityWithAudit(db, req, {
         companyId: invite.companyId,
         actorType: req.actor.type === "agent" ? "agent" : "user",
         actorId:
@@ -4229,7 +4577,7 @@ export function accessRoutes(
         .returning()
         .then((rows) => rows[0]));
 
-      await logActivity(db, {
+      await logActivityWithAudit(db, req, {
         companyId,
         actorType: "user",
         actorId: req.actor.userId ?? "board",
@@ -4287,7 +4635,7 @@ export function accessRoutes(
         .returning()
         .then((rows) => rows[0]));
 
-      await logActivity(db, {
+      await logActivityWithAudit(db, req, {
         companyId,
         actorType: "user",
         actorId: req.actor.userId ?? "board",
@@ -4401,7 +4749,12 @@ export function accessRoutes(
   router.get("/companies/:companyId/user-directory", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const users = await loadCompanyUserDirectory(db, companyId);
+    // Project-scoped roles (manager, member, viewer) only see people who share a
+    // project with them, and only their name and avatar (docs/MULTITENANT_PLAN.md §2.4).
+    const scopedUserId = projectScopedDirectoryUser(req, companyId);
+    const users = scopedUserId
+      ? await loadProjectPeerDirectory(db, companyId, scopedUserId)
+      : await loadCompanyUserDirectory(db, companyId);
     res.json({ users });
   });
 
@@ -4418,8 +4771,15 @@ export function accessRoutes(
 
       const updated = await access.updateMember(companyId, memberId, req.body);
       if (!updated) throw notFound("Member not found");
+      const revokedGrants = updated.principalType === "user" && updated.membershipRole !== memberToUpdate.membershipRole
+        ? await revokeGrantsDroppedByRoleChange(db, { companyId, principalId: updated.principalId,
+          fromRole: memberToUpdate.membershipRole, toRole: updated.membershipRole })
+        : [];
+      if (updated.principalType === "user" && updated.status !== "active") {
+        await stopWorkForRevokedUser(db, { companyId, userId: updated.principalId, reason: "member_suspended" });
+      }
 
-      await logActivity(db, {
+      await logActivityWithAudit(db, req, {
         companyId,
         actorType: "user",
         actorId: req.actor.userId ?? "board",
@@ -4429,6 +4789,7 @@ export function accessRoutes(
         details: {
           membershipRole: updated.membershipRole,
           status: updated.status,
+          ...(revokedGrants.length ? { revokedGrants } : {}),
         },
       });
 
@@ -4463,7 +4824,7 @@ export function accessRoutes(
       );
       if (!updated) throw notFound("Member not found");
 
-      await logActivity(db, {
+      await logActivityWithAudit(db, req, {
         companyId,
         actorType: "user",
         actorId: req.actor.userId ?? "board",
@@ -4501,7 +4862,7 @@ export function accessRoutes(
       });
       if (!result) throw notFound("Member not found");
 
-      await logActivity(db, {
+      await logActivityWithAudit(db, req, {
         companyId,
         actorType: "user",
         actorId: req.actor.userId ?? "board",
@@ -4514,6 +4875,9 @@ export function accessRoutes(
           reassignment: req.body.reassignment ?? null,
         },
       });
+      if (result.member.principalType === "user") {
+        await stopWorkForRevokedUser(db, { companyId, userId: result.member.principalId, reason: "member_removed" });
+      }
 
       const member = (await loadCompanyMemberRecords(db, companyId, { includeArchived: true })).find(
         (entry) => entry.id === memberId,
@@ -4543,7 +4907,7 @@ export function accessRoutes(
         req.actor.userId ?? null
       );
       if (!updated) throw notFound("Member not found");
-      await logActivity(db, {
+      await logActivityWithAudit(db, req, {
         companyId,
         actorType: "user",
         actorId: req.actor.userId ?? "board",
@@ -4569,6 +4933,7 @@ export function accessRoutes(
       assertAccessAdminVisible();
       const userId = req.params.userId as string;
       const result = await access.promoteInstanceAdmin(userId);
+      await recordRequestAuditEvent(db, req, { action: "instance_admin.granted", resourceType: "user", resourceId: userId });
       res.status(201).json(result);
     }
   );
@@ -4642,6 +5007,7 @@ export function accessRoutes(
       const userId = req.params.userId as string;
       const removed = await access.demoteInstanceAdmin(userId);
       if (!removed) throw notFound("Instance admin role not found");
+      await recordRequestAuditEvent(db, req, { action: "instance_admin.revoked", resourceType: "user", resourceId: userId });
       res.json(removed);
     }
   );

@@ -1,3 +1,4 @@
+import { PROJECT_ACCESS_ROLE_KEYS } from "../access-roles.js";
 import { z } from "zod";
 import { PROJECT_STATUSES, PROJECT_ICON_NAMES } from "../constants.js";
 import { envConfigSchema } from "./secret.js";
@@ -146,8 +147,20 @@ export type UpdateProject = z.infer<typeof updateProjectSchema>;
 export const addProjectAccessMemberSchema = z.object({
   subjectType: z.enum(["user", "agent"]),
   subjectId: z.string().min(1),
+  /** Project role for a person (project_admin, developer, viewer). Ignored for agents. */
+  role: z.enum(PROJECT_ACCESS_ROLE_KEYS).optional(),
+  /** On a GitLab-linked project, also give the person access in GitLab (default true). */
+  syncGitlab: z.boolean().optional(),
 });
 
 export type AddProjectAccessMember = z.infer<typeof addProjectAccessMemberSchema>;
+
+export const updateProjectAccessMemberSchema = z.object({
+  role: z.enum(PROJECT_ACCESS_ROLE_KEYS),
+  /** On a GitLab-linked project, also change the person's GitLab access (default true). */
+  syncGitlab: z.boolean().optional(),
+}).strict();
+
+export type UpdateProjectAccessMember = z.infer<typeof updateProjectAccessMemberSchema>;
 
 export type ProjectExecutionWorkspacePolicy = z.infer<typeof projectExecutionWorkspacePolicySchema>;

@@ -328,6 +328,24 @@ array lists every packed migration in journal order with `idx`, `tag`,
 `compatibility`, `classified` (the classifier's verdict before an override),
 `override`, `overrideJustification`, and `reasons`.
 
+### Rolling back a migration
+
+Migrations are forward-only, with one exception. A migration may ship a
+hand-written reverse script at `packages/db/src/migrations-down/<tag>.down.sql`
+(the multi-tenant migrations from 0512 onward do). To roll it back, take a
+backup and run:
+
+```sh
+pnpm --filter @paperclipai/db rollback <tag> --confirm
+```
+
+This rolls back `<tag>` and every later applied migration, newest first. Each
+down script and the removal of its history row run in one transaction, under the
+migrator's advisory lock. The command refuses when a later applied migration has
+no down script. The journal still lists the migration, so deploy the previous
+release afterwards; starting the same release again re-applies it.
+`packages/db/src/tenant-rls.test.ts` checks the round trip.
+
 ## Migration authoring checklist
 
 Older embedded databases can use `SQL_ASCII`. Test encoding-sensitive SQL on

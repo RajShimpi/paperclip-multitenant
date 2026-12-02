@@ -1,8 +1,15 @@
 import type { Request, Response } from "express";
 import type { SecretBindingTargetType } from "@paperclipai/shared";
-import { forbidden, HttpError, unauthorized } from "../errors.js";
+import type { Db } from "@paperclipai/db";
+import { forbidden, HttpError, notFound, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { responsibleUserAuthzShadowMode } from "../services/authorization.js";
+import {
+  authorizationService,
+  responsibleUserAuthzShadowMode,
+  type AuthorizationAction,
+  type AuthorizationResource,
+  type CanDecision,
+} from "../services/authorization.js";
 import { dashboardConversationReadable, type DashboardConversationFields } from "../services/responsibility-privacy.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
@@ -425,4 +432,24 @@ export function buildActorSecretContext(
     actorSource: info.actorSource,
     responsibleUserId: req.actor.userId ?? req.actor.onBehalfOfUserId ?? null,
   };
+}
+
+/**
+ * Route form of `can(actor, action, resource)`. A denial the actor may not know
+ * about (another company, a private project or task, no membership) throws 404
+ * with `notFoundMessage`. Any other denial throws 403 without the policy's
+ * internal explanation.
+ */
+export async function assertCan(
+  db: Db,
+  req: Request,
+  action: AuthorizationAction,
+  resource: AuthorizationResource,
+  options: { notFoundMessage?: string; scope?: Record<string, unknown> | null } = {},
+): Promise<CanDecision> {
+  assertAuthenticated(req);
+  const decision = await authorizationService(db).can(req.actor, action, resource, options.scope);
+  if (decision.allowed) return decision;
+  if (decision.hide) throw notFound(options.notFoundMessage ?? "Not found");
+  throw forbidden("Permission denied", { code: "permission_denied", reason: decision.reason });
 }

@@ -1,4 +1,5 @@
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
+import { agentDefaultActingUserId, assertActingUserAccessForRun } from "./heartbeat/acting-user-access.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
@@ -50,6 +51,7 @@ import { withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isW
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
 import { beginRunStartupStages, endRunStartup, finishRunStartupStages } from "./run-startup-stage.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
+import { resolveAgentHomeProjectId } from "./agent-home-projects.js";
 import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral, REATTACH_AGENT_DIRECTORY_WAIT_MS } from "./heartbeat/agent-directory-busy.js";
 import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-retirement-fallback.js";
 import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, recordHeartbeatAdapterRuntimeServices } from "./heartbeat/runtime-services.js";
@@ -885,6 +887,14 @@ export function resolveHeartbeatSchedulingSuppression(
     return { suppressed: true, reason: "task_drain" };
   }
   return { suppressed: false, reason: null };
+}
+
+/** Whether an agent's previous run worked on a task (so its session holds that task's context). */
+async function lastRunWasTaskScoped(db: Db, companyId: string, runId: string | null | undefined): Promise<boolean> {
+  if (!runId) return false;
+  const [lastRun] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  return Boolean(lastRun && deriveTaskKey(parseObject(lastRun.contextSnapshot), null));
 }
 
 export function heartbeatService(
@@ -2295,6 +2305,11 @@ export function heartbeatService(
       const runtime = await timePreparation("runtime_state", () => ensureRuntimeState(agent));
       if (runtime.sessionId && await runContentDeleted(db, agent.companyId, runtime.lastRunId)) runtime.sessionId = null;
       const context = parseObject(run.contextSnapshot);
+      // Isolation (docs/MULTITENANT_PLAN.md, Phase 9): a wake with no task must not resume
+      // the agent-wide session left by a task run; that conversation may hold another
+      // project's context. Taskless runs still resume other taskless runs.
+      if (runtime.sessionId && !deriveTaskKeyWithHeartbeatFallback(context, null)
+        && await lastRunWasTaskScoped(db, agent.companyId, runtime.lastRunId)) runtime.sessionId = null;
       // Workspace recovery can restart the failed run's sandbox to save its
       // files while this replay prepares. Wait for that stop to settle; the
       // retry authority still decides each attempt.
@@ -2670,6 +2685,16 @@ export function heartbeatService(
       // Initialization has persisted the active context, including an explicit
       // absence of identity inherited from an automatic continuation.
       responsibleUserId = identityContext.responsibleUserId;
+      // The person this agent acts for must still have access (and a GitLab credential
+      // for GitLab-linked projects); otherwise the run stops here, before any work.
+      await timePreparation("acting_user_access", () => assertActingUserAccessForRun(db, {
+        companyId: agent.companyId, agentId: agent.id, agentActingUserId: agentDefaultActingUserId(agent),
+        // A company-default identity is a fallback, not a person this work is done for
+        // (GitHub credentials treat it the same way).
+        responsibleUserId: identityContext.cause === "company_default" ? null : responsibleUserId,
+        projectId: taskProjectId ?? null,
+        extraProjectIds: [executionProjectId ?? null],
+      }));
       const freshRetryFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
       let retryWorkspaceCandidate: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | undefined;
       if (issueId && freshRetryFallback && !externalProvider &&
@@ -3112,8 +3137,11 @@ export function heartbeatService(
         executionTarget,
         workspaceRestoreSource,
       } = preparedWorkspace;
+      // Per-project AGENT_HOME (Phase 9 decision 2): which home this run's agent files use.
+      const agentHomeProjectId = await resolveAgentHomeProjectId(db, { companyId: agent.companyId, agentId: agent.id, projectId: taskProjectId });
       const preparedInstructions = instructionWorkingCopy = createHeartbeatInstructionWorkingCopy({
         observabilityCompatibilityKey: observability?.compatibilityKey,
+        homeProjectId: agentHomeProjectId,
         db, instructionCopies, readRun: () => run!, agent, context,
         session: { taskSession, taskSessionForRun, sessionConfigMetadata },
         workspace: { executionTarget, executionWorkspace, persistedExecutionWorkspace },

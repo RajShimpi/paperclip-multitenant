@@ -1,4 +1,5 @@
 import type { Request, RequestHandler } from "express";
+import { configuredCorsOrigins } from "./cors-allowlist.js";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const DEFAULT_DEV_ORIGINS = [
@@ -53,6 +54,8 @@ function trustedOriginsForRequest(req: Request) {
   // explicitly-configured PAPERCLIP_PUBLIC_URL when it's set.
   const publicUrl = parseOrigin(process.env.PAPERCLIP_PUBLIC_URL?.trim());
   if (publicUrl) origins.add(publicUrl);
+  // Origins the operator explicitly allow-listed for CORS (PAPERCLIP_CORS_ORIGINS).
+  for (const origin of configuredCorsOrigins()) origins.add(origin);
   return origins;
 }
 

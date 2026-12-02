@@ -1,4 +1,6 @@
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
+import { useCompanyCapabilities } from "@/hooks/useCompanyCapabilities";
+import { ScopedMemberNav } from "./ScopedMemberNav";
 import { isWaitingToStart } from "../lib/agent-queue-wait";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import {
@@ -60,6 +62,7 @@ export function Sidebar({ children }: { children?: ReactNode }) {
 
 function ClassicSidebar({ children }: { children?: ReactNode }) {
   const { openNewIssue } = useDialogActions();
+  const { capabilities } = useCompanyCapabilities();
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const chatNavigation = useAgentChatNavigation();
   const unreadChatCount = chatNavigation.chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
@@ -178,6 +181,9 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
         <SidebarCompanyMenu />
       </div>
 
+      {capabilities?.projectScoped ? (
+        <ScopedMemberNav NavItem={SidebarNavItem} className={primarySidebarStyles.nav} groupClassName={primarySidebarStyles.group} hasUnreadNotifications={capabilities.hasUnreadNotifications} />
+      ) : (
       <nav className={primarySidebarStyles.nav}>
         <div className={primarySidebarStyles.group}>
           {/* New Task button aligned with nav items */}
@@ -312,6 +318,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           missingBehavior="placeholder"
         />
       </nav>
+      )}
     </aside>
   );
 }

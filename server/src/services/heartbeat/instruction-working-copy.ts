@@ -56,6 +56,8 @@ export function createHeartbeatInstructionCopyRelease(
 
 interface InstructionWorkingCopyInput {
   observabilityCompatibilityKey?: string;
+  /** The project home for this run's agent files, or null for the shared home (agent-home-projects.ts). */
+  homeProjectId?: string | null;
   db: Db;
   instructionCopies: Copies;
   // The executor replaces its run row before preparation. Callbacks must see it.
@@ -148,7 +150,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
           nativeInstructionReservation = await reserveWarmNativeInstructionDirectory({ companyId: agent.companyId, agentId: agent.id,
             previousRunId: taskSessionForRun.lastRunId, runId: readRun().id, target: executionTarget,
             observabilityCompatibilityKey: input.observabilityCompatibilityKey,
-            canReuse: () => instructionCopies.canReuseWarm(agent.companyId, agent.id, taskSessionForRun!.lastRunId!),
+            canReuse: () => instructionCopies.canReuseWarm(agent.companyId, agent.id, taskSessionForRun!.lastRunId!, input.homeProjectId ?? null),
           });
         }
         if (!warmFiles && nativeRuntimeResolution.kind === "native" && priorWorkingCopy.kind === "agent_files" && taskSession) {
@@ -159,7 +161,8 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
             environmentId: executionTarget?.environmentId ?? null, target: executionTarget, runId: readRun().id, preparationKey: instructionPreparationKey, forceRetirement: !taskSessionForRun,
             adopt: async previousRunId => {
               instructionCopy = await instructionCopies.adopt({ companyId: agent.companyId, agentId: agent.id,
-                runId: readRun().id, previousRunId, target: executionTarget, cwd: executionWorkspace.cwd, allowRetirementHandoff: true });
+                runId: readRun().id, previousRunId, target: executionTarget, cwd: executionWorkspace.cwd, allowRetirementHandoff: true,
+                homeProjectId: input.homeProjectId ?? null });
               return nativeInstructionWorkingCopy() ?? null;
             },
           });
@@ -171,7 +174,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
           companyId: agent.companyId, agentId: agent.id, runId: readRun().id,
           target: executionTarget, cwd: executionWorkspace.cwd,
           legacy: Object.keys(priorFileInput).length > 0 && priorWorkingCopy.kind !== "agent_files",
-          warm: warmFiles, reuseRunId,
+          warm: warmFiles, reuseRunId, homeProjectId: input.homeProjectId ?? null,
           onWarmHandoff: copy => {
             instructionCopy = copy;
             nativeInstructionReservation?.adopt(copy.executionRoot, collectStoppedInstructions);

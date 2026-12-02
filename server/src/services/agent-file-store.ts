@@ -16,6 +16,7 @@ import { authorizeInstructionCommit, authorizeInstructionRead } from "./agent-in
 import { assertInstructionPathSafe, instructionPath, instructionBytes, materializeInstructionBytes, readInstructionBytes, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { agentInstructionsBundleMode, deriveBundleState, resolveManagedInstructionsRoot } from "./agent-instructions.js";
 import type { AuthorizationActor } from "./authorization.js";
+import { currentAgentHomeProjectId, withAgentHomeScope } from "./agent-home-scope.js";
 import { agentFileProjectionCurrent, durableAgentFilesEnabled, invalidateAgentFileProjection, persistDurableAgentFiles, restoreDurableAgentFiles, uploadAgentFilesBeforeCommit, withAgentFilesRestoredBeforeLock, type PreparedAgentFileObjects } from "./agent-file-durability.js";
 
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -71,6 +72,7 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
   if (agentInstructionsBundleMode(agent) === "external") throw unprocessable("External instructions must be migrated to managed storage first");
   const root = resolveManagedInstructionsRoot(agent);
   if (await restoreDurableAgentFiles(tx, agent, root)) return root;
+  if (currentAgentHomeProjectId()) return adoptProjectHome(tx, agent, root);
   const storedRoot = agent.adapterConfig.instructionsRootPath;
   if (durableAgentFilesEnabled() && typeof storedRoot === "string"
     && (path.resolve(storedRoot) !== root || !await readInstructionBytes(root, deriveBundleState(agent).entryFile))) {
@@ -95,6 +97,33 @@ export async function adoptAgentFiles(tx: Tx, agent: Agent): Promise<string> {
     .where(and(eq(agentInstructionHeads.companyId, agent.companyId), eq(agentInstructionHeads.agentId, agent.id)));
   for (const entry of legacy) await materializeInstructionBytes(root, entry.entryFile, Buffer.from(entry.contentBase64, "base64"));
   await materializeInstructionBytes(markerRoot, marker, Buffer.from(JSON.stringify({ schema: AGENT_FILES_CONTRACT })));
+  await persistDurableAgentFiles(tx, agent, root, true);
+  return root;
+}
+
+/**
+ * A project home (agent-home-scope.ts) starts with the shared home's instruction entry only:
+ * never the shared memory, which may hold other projects' context. Later runs refresh the
+ * entry from the shared home (`refreshProjectHomeInstructions`).
+ */
+async function adoptProjectHome(tx: Tx, agent: Agent, root: string): Promise<string> {
+  const markerRoot = path.join(path.dirname(root), "file-sync");
+  const marker = "adopted.json";
+  await fs.mkdir(root, { recursive: true, mode: 0o700 });
+  const filename = await assertInstructionPathSafe(markerRoot, marker);
+  const adopted = await fs.readFile(filename, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (adopted === null) {
+    const entryFile = deriveBundleState(agent).entryFile;
+    const sharedRoot = await withAgentHomeScope(null, () => adoptAgentFiles(tx, agent));
+    const bytes = await readInstructionBytes(sharedRoot, entryFile);
+    if (bytes) await materializeInstructionBytes(root, entryFile, bytes);
+    await materializeInstructionBytes(markerRoot, marker, Buffer.from(JSON.stringify({ schema: AGENT_FILES_CONTRACT, seededFrom: "shared" })));
+  } else if (JSON.parse(adopted).schema !== AGENT_FILES_CONTRACT) {
+    throw new Error("Unsupported agent file contract");
+  }
   await persistDurableAgentFiles(tx, agent, root, true);
   return root;
 }
@@ -253,10 +282,29 @@ export function agentFileStore(db: Db) {
     }
     await locked(companyId, agentId, actor, true, async () => undefined);
   }
+  /**
+   * Inside a project home scope: copy the shared home's instruction entry into the project
+   * home when they differ. Instructions stay shared and are edited in the shared home; an
+   * agent's edits to the entry during a project run are replaced at its next run there.
+   */
+  async function refreshProjectHomeInstructions(companyId: string, agentId: string, actor: AuthorizationActor) {
+    if (!currentAgentHomeProjectId()) return;
+    const shared = await withAgentHomeScope(null, () => locked(companyId, agentId, actor, false, async (_tx, agent, root) => {
+      const entryFile = deriveBundleState(agent).entryFile;
+      return { entryFile, bytes: await readInstructionBytes(root, entryFile) };
+    }));
+    const current = await locked(companyId, agentId, actor, false, (_tx, _agent, root) => readInstructionBytes(root, shared.entryFile));
+    if ((current === null && shared.bytes === null) || (current && shared.bytes && current.equals(shared.bytes))) return;
+    await locked(companyId, agentId, actor, true, async (_tx, _agent, root) => {
+      if (shared.bytes) await materializeInstructionBytes(root, shared.entryFile, shared.bytes);
+      else await fs.rm(await assertInstructionPathSafe(root, shared.entryFile), { force: true });
+    });
+  }
   return {
     locked,
     authorizeSave,
     saveUnchanged,
+    refreshProjectHomeInstructions,
     download: async (companyId: string, agentId: string, relative: string, actor: AuthorizationActor) => {
       const opened: { file: Awaited<ReturnType<typeof openAgentFile>> } = { file: null };
       try {

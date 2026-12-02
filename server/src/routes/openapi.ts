@@ -1410,6 +1410,9 @@ const AGENT_SETUP_TOKEN_OPERATIONS = new Set([
 ]);
 
 const PUBLIC_OPERATIONS = new Set([
+  "POST /api/gitlab/webhooks/{linkId}",
+  "POST /api/integrations/{id}/webhook",
+  "GET /api/integrations/{id}/webhook",
   "GET /api/agent-avatars/{version}/{palette}/{file}",
   "GET /api/health",
   "GET /api/liveness",
@@ -1558,6 +1561,44 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/import/jobs/{jobId}",
   "POST /api/board-claim/{token}/claim",
   "GET /api/cli-auth/me",
+  "GET /api/companies/{companyId}/audit-logs",
+  "PUT /api/agents/{id}/acting-user",
+  "GET /api/companies/{companyId}/me/capabilities",
+  "GET /api/companies/{companyId}/integrations/providers",
+  "GET /api/companies/{companyId}/integrations",
+  "POST /api/issues/{id}/stop-agent",
+  "POST /api/companies/{companyId}/personal-agents",
+  "GET /api/companies/{companyId}/agent-projects",
+  "POST /api/companies/{companyId}/integrations",
+  "GET /api/integrations/{id}",
+  "PATCH /api/integrations/{id}",
+  "DELETE /api/integrations/{id}",
+  "POST /api/integrations/{id}/test",
+  "GET /api/integrations/{id}/permissions",
+  "PUT /api/integrations/{id}/permissions",
+  "DELETE /api/integrations/{id}/permissions/{permissionId}",
+  "GET /api/companies/{companyId}/integrations/dead-letters",
+  "POST /api/companies/{companyId}/integrations/dead-letters/{direction}/{itemId}/retry",
+  "POST /api/companies/{companyId}/integrations/dead-letters/{direction}/{itemId}/discard",
+  "GET /api/companies/{companyId}/me/notifications",
+  "POST /api/companies/{companyId}/me/notifications/read",
+  "GET /api/companies/{companyId}/user-budgets/me",
+  "GET /api/companies/{companyId}/user-budgets",
+  "PUT /api/companies/{companyId}/user-budgets/{userId}",
+  "DELETE /api/companies/{companyId}/user-budgets/{userId}",
+  "POST /api/companies/{companyId}/gitlab/instances",
+  "DELETE /api/companies/{companyId}/gitlab/instances/{instanceId}",
+  "GET /api/companies/{companyId}/gitlab/me",
+  "PUT /api/companies/{companyId}/gitlab/instances/{instanceId}/credential",
+  "POST /api/companies/{companyId}/gitlab/instances/{instanceId}/credential/validate",
+  "DELETE /api/companies/{companyId}/gitlab/instances/{instanceId}/credential",
+  "GET /api/companies/{companyId}/gitlab/instances/{instanceId}/projects",
+  "GET /api/companies/{companyId}/gitlab/instances/{instanceId}/importable-projects",
+  "POST /api/companies/{companyId}/gitlab/instances/{instanceId}/import",
+  "POST /api/companies/{companyId}/gitlab/instances/{instanceId}/access-sync",
+  "POST /api/projects/{id}/gitlab-links",
+  "DELETE /api/projects/{id}/gitlab-links/{linkId}",
+  "GET /api/instance/audit-logs",
   "POST /api/companies/{companyId}/openclaw/invite-prompt",
   "PATCH /api/companies/{companyId}/members/{memberId}",
   "PATCH /api/companies/{companyId}/members/{memberId}/role-and-grants",
@@ -1583,6 +1624,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/projects/{projectId}",
   "POST /api/projects/{id}/access-members",
+  "PATCH /api/projects/{id}/access-members/{memberId}",
   "DELETE /api/projects/{id}/access-members/{memberId}",
   "GET /api/companies/{companyId}/secret-provider-configs",
   "POST /api/companies/{companyId}/secret-provider-configs",
@@ -4141,6 +4183,47 @@ registry.registerPath({
   path: "/api/agents/{id}/instructions-bundle",
   tags: ["agents"],
   summary: "Get agent instructions bundle",
+  description: "With ?projectHome=<projectId>, reads that project's own agent home (read-only); the project must be readable.",
+  request: { params: z.object({ id: z.string() }), query: z.object({ projectHome: z.string().optional() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/stop-agent",
+  tags: ["agents"],
+  summary: "Stop the agent working on a task",
+  description: "Cancels every waiting or running run of the task and removes the assigned agent, so nothing restarts until an agent is assigned again. An in-progress task goes back to To do. Needs permission to change the task.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/agent-projects",
+  tags: ["agents"],
+  summary: "Projects each agent belongs to",
+  description: "For the agents list: the projects each agent is a member of. Only agents and projects the caller may see are included.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/personal-agents",
+  tags: ["agents"],
+  summary: "Create my own agent",
+  description: "A member (not a viewer) creates a Claude Code or Codex agent for themselves. It always acts for its creator, and only the creator and company owners/admins can see, run, change or assign work to it. The AI connection must be one the creator may already use.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/project-homes",
+  tags: ["agents"],
+  summary: "List an agent's per-project homes",
+  description: "Projects in which the agent keeps a separate AGENT_HOME (instructions are shared, memory is per project). Only projects the person can read are listed.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -5566,6 +5649,19 @@ registry.registerPath({
     404: r.notFound,
     422: r.unprocessable,
   },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/projects/{id}/access-members/{memberId}",
+  tags: ["projects"],
+  summary: "Change a person's project role",
+  description: "Sets project_admin, developer or viewer for a person on this project. Company owners and admins, the project's privacy owner, and project admins among project-scoped members may change roles.",
+  request: {
+    params: z.object({ id: z.string(), memberId: z.string() }),
+    body: { content: { "application/json": { schema: z.object({ role: z.enum(["project_admin", "developer", "viewer"]) }) } } },
+  },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
 });
 
 registry.registerPath({
@@ -7867,6 +7963,16 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/invites/{inviteId}/resend",
+  tags: ["access"],
+  summary: "Resend an email invite with a new link",
+  description: "Issues a new invite token (the previous link stops working), restarts the expiry, and emails the link when email delivery is configured. Only open invites bound to an email address can be resent.",
+  request: { params: z.object({ inviteId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/invites/{inviteId}/revoke",
   tags: ["access"],
   summary: "Revoke an invite",
@@ -7989,6 +8095,374 @@ registry.registerPath({
   summary: "Get company user directory",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/gitlab/instances",
+  tags: ["gitlab"],
+  summary: "List the company's GitLab instances",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/gitlab/instances",
+  tags: ["gitlab"],
+  summary: "Connect a GitLab instance",
+  description: "Requires integrations:manage. The caller's own access token is validated against GitLab and saved as their credential; it is never returned.",
+  request: { params: z.object({ companyId: z.string() }), body: { content: { "application/json": { schema: z.object({ baseUrl: z.string(), label: z.string().optional(), token: z.string() }) } } } },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/companies/{companyId}/gitlab/instances/{instanceId}",
+  tags: ["gitlab"],
+  summary: "Disconnect a GitLab instance",
+  description: "Removes the instance, every person's saved token for it, and its project links. Requires integrations:manage.",
+  request: { params: z.object({ companyId: z.string(), instanceId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/gitlab/me",
+  tags: ["gitlab"],
+  summary: "Your GitLab connection status",
+  description: "Per instance: your credential's last four characters, status, scopes and expiry, and whether you must connect (you are assigned to GitLab-linked projects).",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/gitlab/instances/{instanceId}/credential",
+  tags: ["gitlab"],
+  summary: "Save your GitLab access token",
+  description: "Validates scopes, expiry and access to every GitLab project linked to your projects before saving. The token is encrypted and never returned.",
+  request: { params: z.object({ companyId: z.string(), instanceId: z.string() }), body: { content: { "application/json": { schema: z.object({ token: z.string() }) } } } },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/gitlab/instances/{instanceId}/credential/validate",
+  tags: ["gitlab"],
+  summary: "Re-check your GitLab token",
+  request: { params: z.object({ companyId: z.string(), instanceId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/companies/{companyId}/gitlab/instances/{instanceId}/credential",
+  tags: ["gitlab"],
+  summary: "Remove your GitLab token",
+  request: { params: z.object({ companyId: z.string(), instanceId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/gitlab/instances/{instanceId}/projects",
+  tags: ["gitlab"],
+  summary: "Browse GitLab projects your token can reach",
+  request: { params: z.object({ companyId: z.string(), instanceId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/projects/{id}/gitlab-links",
+  tags: ["gitlab"],
+  summary: "List GitLab projects linked to a project",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/projects/{id}/gitlab-links",
+  tags: ["gitlab"],
+  summary: "Link a GitLab project",
+  description: "Requires integrations:manage or the project admin role. Uses your own GitLab token; creates a signed webhook when a public URL is configured.",
+  request: { params: z.object({ id: z.string() }), body: { content: { "application/json": { schema: z.object({ gitlabInstanceId: z.string(), gitlabProjectId: z.number(), createWebhook: z.boolean().optional() }) } } } },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/gitlab/instances/{instanceId}/importable-projects",
+  tags: ["gitlab"],
+  summary: "GitLab projects you can import",
+  description: "The caller's GitLab projects (their own token), marking those already linked. Needs integrations:manage and projects:create.",
+  request: { params: z.object({ companyId: z.string(), instanceId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/gitlab/instances/{instanceId}/import",
+  tags: ["gitlab"],
+  summary: "Import GitLab projects as Paperclip projects",
+  description: "Creates one linked Paperclip project per GitLab project, then syncs everyone's access from their own GitLab tokens.",
+  request: {
+    params: z.object({ companyId: z.string(), instanceId: z.string() }),
+    body: { content: { "application/json": { schema: z.object({ gitlabProjectIds: z.array(z.number()) }) } } },
+  },
+  responses: { 201: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/gitlab/instances/{instanceId}/access-sync",
+  tags: ["gitlab"],
+  summary: "Re-check everyone's GitLab access now",
+  description: "GitLab Maintainer/Owner gives Project admin, Developer gives Developer, lower levels give Viewer. Access the sync gave is removed when GitLab access is gone; access granted in Paperclip stays. Needs integrations:manage.",
+  request: { params: z.object({ companyId: z.string(), instanceId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/projects/{id}/gitlab-links/{linkId}",
+  tags: ["gitlab"],
+  summary: "Unlink a GitLab project",
+  request: { params: z.object({ id: z.string(), linkId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/gitlab/webhooks/{linkId}",
+  tags: ["gitlab"],
+  summary: "Receive a GitLab webhook",
+  description: "Public: verified by the link's signing token (webhook-signature) or secret token (X-Gitlab-Token). Deliveries are deduplicated by webhook-id / Idempotency-Key.",
+  request: { params: z.object({ linkId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/acting-user",
+  tags: ["agents"],
+  summary: "Get the person an agent acts for",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/agents/{id}/acting-user",
+  tags: ["agents"],
+  summary: "Set the person an agent acts for",
+  description: "Decides whose credentials (for example their GitLab token) the agent uses when a task has no responsible person. You may choose yourself; choosing someone else needs org:settings_manage.",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: { content: { "application/json": { schema: z.object({ userId: z.string().nullable() }) } } },
+  },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/user-budgets/me",
+  tags: ["budgets"],
+  summary: "Your monthly spend limit and spend",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/user-budgets",
+  tags: ["budgets"],
+  summary: "List per-person monthly spend limits",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/user-budgets/{userId}",
+  tags: ["budgets"],
+  summary: "Set a person's monthly spend limit",
+  request: { params: z.object({ companyId: z.string(), userId: z.string() }), body: { content: { "application/json": { schema: z.object({ monthlyCents: z.number(), hardStopEnabled: z.boolean().optional() }) } } } },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/companies/{companyId}/user-budgets/{userId}",
+  tags: ["budgets"],
+  summary: "Remove a person's monthly spend limit",
+  request: { params: z.object({ companyId: z.string(), userId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+const integrationIdParams = z.object({ id: z.string() });
+const integrationBody = (schema: z.ZodTypeAny) => ({ content: { "application/json": { schema } } });
+
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/integrations/providers", tags: ["integrations"],
+  summary: "Integration types this server supports",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/integrations", tags: ["integrations"],
+  summary: "List integrations you can use",
+  description: "Integration managers see all. Others see only integrations they were granted, or project integrations their project role may use. Credentials are never returned.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/integrations", tags: ["integrations"],
+  summary: "Connect an integration",
+  description: "Needs integrations:manage. The credential and webhook secret are stored envelope-encrypted and are write-only.",
+  request: { params: z.object({ companyId: z.string() }), body: integrationBody(z.object({
+    type: z.string(), name: z.string(), projectId: z.string().nullable().optional(),
+    config: z.record(z.string(), z.unknown()).optional(), credential: z.record(z.string(), z.string()).optional(), webhookSecret: z.string().optional(),
+  })) },
+  responses: { 201: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+registry.registerPath({
+  method: "get", path: "/api/integrations/{id}", tags: ["integrations"], summary: "Read an integration",
+  request: { params: integrationIdParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+registry.registerPath({
+  method: "patch", path: "/api/integrations/{id}", tags: ["integrations"], summary: "Change an integration",
+  description: "Rename, reconfigure, replace the credential or webhook secret, pause or resume. Resuming requeues items held while paused.",
+  request: { params: integrationIdParams, body: integrationBody(z.object({
+    name: z.string().optional(), config: z.record(z.string(), z.unknown()).optional(), credential: z.record(z.string(), z.string()).optional(),
+    webhookSecret: z.string().nullable().optional(), status: z.enum(["active", "paused"]).optional(),
+  })) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+registry.registerPath({
+  method: "delete", path: "/api/integrations/{id}", tags: ["integrations"], summary: "Disconnect and delete an integration",
+  request: { params: integrationIdParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+registry.registerPath({
+  method: "post", path: "/api/integrations/{id}/test", tags: ["integrations"], summary: "Test the connection",
+  request: { params: integrationIdParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+registry.registerPath({
+  method: "get", path: "/api/integrations/{id}/permissions", tags: ["integrations"], summary: "Who may use or manage an integration",
+  request: { params: integrationIdParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+registry.registerPath({
+  method: "put", path: "/api/integrations/{id}/permissions", tags: ["integrations"], summary: "Grant use or management of an integration",
+  description: "Needs company integrations:manage.",
+  request: { params: integrationIdParams, body: integrationBody(z.object({
+    subjectType: z.enum(["user", "agent", "project_role"]), subjectId: z.string(), canUse: z.boolean().optional(), canManage: z.boolean().optional(),
+  })) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+registry.registerPath({
+  method: "delete", path: "/api/integrations/{id}/permissions/{permissionId}", tags: ["integrations"], summary: "Remove an integration grant",
+  request: { params: z.object({ id: z.string(), permissionId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/integrations/dead-letters", tags: ["integrations"],
+  summary: "Integration deliveries that need a person",
+  description: "Inbound events and outbound messages that gave up after retries, or were held while their integration was paused.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+for (const action of ["retry", "discard"] as const) {
+  registry.registerPath({
+    method: "post", path: `/api/companies/{companyId}/integrations/dead-letters/{direction}/{itemId}/${action}`, tags: ["integrations"],
+    summary: action === "retry" ? "Retry a failed integration delivery" : "Discard a failed integration delivery",
+    request: { params: z.object({ companyId: z.string(), direction: z.enum(["inbound", "outbound"]), itemId: z.string() }) },
+    responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  });
+}
+registry.registerPath({
+  method: "post", path: "/api/issues/{issueId}/integration-replies", tags: ["integrations"],
+  summary: "Reply to the customer on a linked conversation",
+  description: "Sends a public reply on the Zammad ticket, Crisp chat or other conversation the task came from. Ordinary task comments only ever go out as internal notes. Needs permission to comment on the task and to use the integration.",
+  request: { params: z.object({ issueId: z.string() }), body: integrationBody(z.object({ body: z.string(), integrationId: z.string().optional() })) },
+  responses: { 202: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+registry.registerPath({
+  method: "get", path: "/api/integrations/{id}/webhook", tags: ["integrations"], summary: "Answer a provider's webhook verification handshake",
+  description: "Public. For providers that verify an endpoint with a GET (WhatsApp hub.challenge). Anything else answers 401.",
+  request: { params: integrationIdParams },
+  responses: { 200: r.ok(), 401: r.unauthorized },
+});
+registry.registerPath({
+  method: "post", path: "/api/integrations/{id}/webhook", tags: ["integrations"], summary: "Receive an integration webhook",
+  description: "Public: verified by the provider's signature (for Plane, X-Plane-Signature HMAC-SHA256 with the webhook secret). Deliveries are deduplicated by the provider's event id.",
+  request: { params: integrationIdParams },
+  responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/me/capabilities",
+  tags: ["access"],
+  summary: "What you can do in this company",
+  description: "Role, whether the role is project-scoped, capability flags for navigation, GitLab connection prompts and unread notices. Routes still enforce access themselves.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/me/notifications",
+  tags: ["access"],
+  summary: "Your notifications",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/me/notifications/read",
+  tags: ["access"],
+  summary: "Mark your notifications read",
+  request: { params: z.object({ companyId: z.string() }), body: { content: { "application/json": { schema: z.object({ id: z.string().optional() }) } } } },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+const auditLogQuery = z.object({
+  action: z.string().optional(),
+  actorUserId: z.string().optional(),
+  outcome: z.enum(["success", "denied", "failure"]).optional(),
+  resourceType: z.string().optional(),
+  resourceId: z.string().optional(),
+  from: z.string().optional(),
+  to: z.string().optional(),
+  before: z.string().optional(),
+  limit: z.string().optional(),
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/audit-logs",
+  tags: ["access"],
+  summary: "List the company's security audit log",
+  description: "Sign-ins, role and membership changes, invites, credential and integration changes, agent start/stop. Requires audit:view (owner and admin by default); people outside the company get 404. Newest first; pass the returned nextCursor as `before` for the next page.",
+  request: { params: z.object({ companyId: z.string() }), query: auditLogQuery },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/instance/audit-logs",
+  tags: ["access"],
+  summary: "List instance-level account security events",
+  description: "Account events that belong to no company (sign-in, lockout, password reset, 2FA). Instance admins only.",
+  request: { query: auditLogQuery },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
 registry.registerPath({

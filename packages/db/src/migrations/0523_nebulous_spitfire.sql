@@ -1,0 +1,4 @@
+-- paperclip:migration-compat online_compatible: adds a defaulted jsonb column, a nullable column and a partial index to integrations, a table created by 0521 in this same release; no previous release reads or writes it, so nothing running is locked or scanned.
+ALTER TABLE "integrations" ADD COLUMN "state" jsonb DEFAULT '{}'::jsonb NOT NULL;--> statement-breakpoint
+ALTER TABLE "integrations" ADD COLUMN "next_maintenance_at" timestamp with time zone;--> statement-breakpoint
+CREATE INDEX "integrations_maintenance_idx" ON "integrations" USING btree ("next_maintenance_at") WHERE "integrations"."next_maintenance_at" is not null;

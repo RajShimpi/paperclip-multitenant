@@ -1107,7 +1107,19 @@ export function accessService(db: Db) {
       return;
     }
 
-    await ensureMembership(companyId, principalType, principalId, "member", "active");
+    // Keep a person's existing company role. Since 0515, "member" is a
+    // project-scoped role, so writing it here would demote an operator or admin
+    // whenever one of their permissions changes. Agents keep the "member" marker.
+    const currentMembership = principalType === "user"
+      ? await getMembership(companyId, principalType, principalId)
+      : null;
+    await ensureMembership(
+      companyId,
+      principalType,
+      principalId,
+      principalType === "user" ? currentMembership?.membershipRole ?? "operator" : "member",
+      "active",
+    );
 
     const existing = await db
       .select()

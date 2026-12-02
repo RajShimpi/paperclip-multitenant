@@ -1,3 +1,4 @@
+import { getTableName, type Table } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -221,8 +222,11 @@ function createDirectHumanInviteDbStub(defaultsPayload: Record<string, unknown> 
     [{ email: "invitee@example.com" }],
     [],
   ];
-  const updateResponses = [[], [approvedJoinRequest]];
+  // The first update atomically claims the invite and returns the claimed row.
+  const updateResponses = [[{ id: "invite-1" }], [approvedJoinRequest]];
   const insertResponses = [[createdJoinRequest]];
+  const auditValues: unknown[] = [];
+  const notificationValues: unknown[] = [];
 
   const db = {
     select() {
@@ -233,7 +237,15 @@ function createDirectHumanInviteDbStub(defaultsPayload: Record<string, unknown> 
         onSet: (value) => updateValues.push(value),
       });
     },
-    insert() {
+    insert(table: unknown) {
+      // Security audit rows (audit_logs) are recorded separately from domain inserts.
+      if (getTableName(table as Table) === "audit_logs") {
+        return createQuery([], { onValues: (value) => auditValues.push(value) });
+      }
+      // Personal notices (notifications) are recorded separately too.
+      if (getTableName(table as Table) === "notifications") {
+        return createQuery([], { onValues: (value) => notificationValues.push(value) });
+      }
       return createQuery(insertResponses.shift() ?? [], {
         onValues: (value) => insertedValues.push(value),
       });
@@ -243,7 +255,7 @@ function createDirectHumanInviteDbStub(defaultsPayload: Record<string, unknown> 
     },
   };
 
-  return { db, insertedValues, updateValues };
+  return { db, insertedValues, updateValues, auditValues, notificationValues };
 }
 
 function createAcceptedHumanInviteReplayDbStub() {
@@ -363,7 +375,7 @@ describe("POST /invites/:token/accept", () => {
   });
 
   it("grants company access immediately for a human invite", async () => {
-    const { db, insertedValues, updateValues } = createDirectHumanInviteDbStub();
+    const { db, insertedValues, updateValues, auditValues, notificationValues } = createDirectHumanInviteDbStub();
     const app = createAppWithActor(db, {
       type: "board",
       source: "session",
@@ -378,6 +390,14 @@ describe("POST /invites/:token/accept", () => {
 
     expect(res.status).toBe(202);
     expect(res.body.status).toBe("approved");
+    expect(auditValues).toEqual(expect.arrayContaining([
+      expect.objectContaining({ action: "invite.accepted", companyId: "company-1" }),
+      expect.objectContaining({ action: "member.added", companyId: "company-1" }),
+    ]));
+    // The person who sent the invite is told it was accepted.
+    expect(notificationValues).toEqual([
+      expect.objectContaining({ kind: "invite_accepted", userId: "inviter-user", companyId: "company-1" }),
+    ]);
     expect(insertedValues).toEqual([
       expect.objectContaining({
         inviteId: "invite-1",

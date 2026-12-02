@@ -123,13 +123,13 @@ function logAuthHttpError(method: string, path: string, status: number, statusTe
   });
 }
 
-async function authPost(path: string, body: Record<string, unknown>): Promise<unknown> {
+async function authPost(path: string, body: Record<string, unknown>, extraHeaders: Record<string, string> = {}): Promise<unknown> {
   let res: Response;
   try {
     res = await fetch(`/api/auth${path}`, {
       method: "POST",
       credentials: "include",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...extraHeaders },
       body: JSON.stringify(body),
     });
   } catch (networkError) {
@@ -182,12 +182,16 @@ export const authApi = {
     return nested;
   },
 
-  signInEmail: async (input: { email: string; password: string }) => {
-    await authPost("/sign-in/email", input);
+  /** Resolves `{ twoFactorRedirect: true }` when the account needs its second factor next. */
+  signInEmail: async (input: { email: string; password: string }): Promise<{ twoFactorRedirect: boolean }> => {
+    const payload = await authPost("/sign-in/email", input);
+    return { twoFactorRedirect: Boolean(payload && typeof payload === "object" && (payload as { twoFactorRedirect?: unknown }).twoFactorRedirect === true) };
   },
 
-  signUpEmail: async (input: { name: string; email: string; password: string }) => {
-    await authPost("/sign-up/email", input);
+  /** `inviteToken` is required on invite-only instances; it travels in a header, never the body. */
+  signUpEmail: async (input: { name: string; email: string; password: string; inviteToken?: string | null }) => {
+    const { inviteToken, ...body } = input;
+    await authPost("/sign-up/email", body, inviteToken ? { "X-Paperclip-Invite-Token": inviteToken } : {});
   },
 
   getProfile: async (): Promise<CurrentUserProfile> => {

@@ -50,6 +50,15 @@ import { cloudStackCreateUrl } from "./lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
 
 const AuthPage = lazy(() => import("./pages/Auth").then((module) => ({ default: module.AuthPage })));
+const AccountSecurityPage = lazy(() => import("./pages/security/SecurityPages").then((module) => ({ default: module.AccountSecurityPage })));
+const GitLabSettingsPage = lazy(() => import("./pages/security/SecurityPages").then((module) => ({ default: module.GitLabSettingsPage })));
+const AuditLogPage = lazy(() => import("./pages/security/SecurityPages").then((module) => ({ default: module.AuditLogPage })));
+const SpendLimitsPage = lazy(() => import("./pages/security/SecurityPages").then((module) => ({ default: module.SpendLimitsPage })));
+const NotificationsPage = lazy(() => import("./pages/security/SecurityPages").then((module) => ({ default: module.NotificationsPage })));
+const IntegrationsPage = lazy(() => import("./pages/security/IntegrationsPage").then((module) => ({ default: module.IntegrationsPage })));
+const ForgotPasswordPage = lazy(() => import("./pages/AccountRecovery").then((module) => ({ default: module.ForgotPasswordPage })));
+const ResetPasswordPage = lazy(() => import("./pages/AccountRecovery").then((module) => ({ default: module.ResetPasswordPage })));
+const TwoFactorRequiredPage = lazy(() => import("./pages/AccountRecovery").then((module) => ({ default: module.TwoFactorRequiredPage })));
 const BoardClaimPage = lazy(() => import("./pages/BoardClaim").then((module) => ({ default: module.BoardClaimPage })));
 const CliAuthPage = lazy(() => import("./pages/CliAuth").then((module) => ({ default: module.CliAuthPage })));
 const InviteLandingPage = lazy(() => import("./pages/InviteLanding").then((module) => ({ default: module.InviteLandingPage })));
@@ -174,6 +183,12 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="companies" element={<Companies />} />
       <Route path="company/settings" element={<CompanySettings />} />
       <Route path="company/settings/connections" element={<CompanyConnections />} />
+      <Route path="company/settings/security/account" element={<AccountSecurityPage />} />
+      <Route path="company/settings/security/gitlab" element={<GitLabSettingsPage />} />
+      <Route path="company/settings/security/audit" element={<AuditLogPage />} />
+      <Route path="company/settings/integrations" element={<IntegrationsPage />} />
+      <Route path="company/settings/security/spend" element={<SpendLimitsPage />} />
+      <Route path="notifications" element={<NotificationsPage />} />
       <Route path="company/settings/environments" element={<Navigate to="/company/settings/instance/environments" replace />} />
       <Route path="company/settings/cloud-upstream" element={<Navigate to="/company/export" replace />} />
       <Route element={<HiddenSettingsPageGate pageKey="company.members" />}>
@@ -802,6 +817,9 @@ export function App() {
     <>
         <Route path="oauth-handoff" element={<PaperclipCloudOAuthHandoffPage />} />
         <Route path="auth" element={<AuthPage />} />
+        <Route path="auth/forgot-password" element={<ForgotPasswordPage />} />
+        <Route path="auth/reset-password" element={<ResetPasswordPage />} />
+        <Route path="auth/two-factor-setup" element={<TwoFactorRequiredPage />} />
         <Route path="board-claim/:token" element={<BoardClaimPage />} />
         <Route path="mcp-connect/:id" element={<McpConnectPage />} />
         <Route path="dot-connect/:id" element={<McpConnectPage agentPairingOnly />} />
